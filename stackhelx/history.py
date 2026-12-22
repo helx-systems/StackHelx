@@ -61,7 +61,11 @@ def append(pid: str, data: dict[str, Any]) -> None:
 
 
 def read(pid: str, limit: int = 5) -> list[dict[str, Any]]:
-    limit = max(1, min(limit, MAX_LIMIT))
+    return tail(pid, max(1, min(limit, MAX_LIMIT)))
+
+
+def tail(pid: str, limit: int) -> list[dict[str, Any]]:
+    """Como `read`, sin el tope que protege a la API."""
     try:
         path = _history_file(pid)
     except ValueError:

@@ -238,21 +238,40 @@ asistentes inteligentes (Claude Desktop, Cursor, Gemini, Antigravity) inspeccion
 del stack, ejecuten scripts declarados en `stack.yaml`, consulten puertos y diagnostiquen errores
 en tiempo real durante sesiones de desarrollo guiado.
 
-Las nueve herramientas que expone:
+`up`, `down`, `logs` y el estado real pasan por un `stackhelx serve` abierto: lo
+que arranca un agente aparece en la interfaz y lo puedes apagar desde ahí. Si
+`serve` está cerrado, esas herramientas responden con un error que dice cómo
+abrirlo; nunca lo abren por su cuenta. Si tu `serve` usa otro puerto, indícalo
+con `stackhelx mcp --port 7667`.
+
+Las doce herramientas que expone:
 
 | Herramienta | Qué hace |
 |---|---|
-| `stackhelx_status` | Estado de servicios, proyectos y puertos |
+| `stackhelx_up` | Arranca el stack y espera a que esté listo, hasta 50 segundos. Si falla, devuelve la causa y las últimas líneas del log. Un estado `starting` significa que sigue arrancando, no que falló |
+| `stackhelx_down` | Apaga el stack y responde cuando terminó de apagarse |
+| `stackhelx_logs` | Últimas líneas de log del stack, o de un solo `service` |
+| `stackhelx_status` | Configuración del stack y, en `live`, el estado real de cada servicio |
 | `stackhelx_doctor` | Diagnóstico del entorno, con la solución sugerida de cada check |
 | `stackhelx_ports` | Escanea puertos, los que le pases o los del stack |
 | `stackhelx_free_port` | Cierra el proceso que ocupa un puerto |
 | `stackhelx_share` | Abre un túnel público hacia un puerto local |
-| `stackhelx_run` | Ejecuta un script o pipeline de `stack.yaml` |
+| `stackhelx_run` | Ejecuta un script o pipeline de `stack.yaml` y devuelve su código y su salida (últimos 8.000 bytes). Lo detiene a los `timeout` segundos, 600 por defecto |
 | `stackhelx_clean` | Limpia recursos de Docker |
 | `stackhelx_history` | Historial de arranques del proyecto |
 | `stackhelx_init` | Congela lo detectado en un `stack.yaml` |
 
-Todas aceptan un `path` opcional; sin él trabajan sobre el directorio actual.
+Las de proyecto aceptan un `path` opcional; sin él trabajan sobre el directorio
+actual. Las nueve anteriores a la 1.7 responden también por su nombre
+`portmaster_*`.
+
+`stackhelx_up` registra el proyecto si no lo estaba y ejecuta los comandos de su
+`stack.yaml` sin la confirmación que pide el CLI: la única es la de tu cliente
+MCP. Un stack iniciado fuera de StackHelx se informa con su puerto y no se apaga.
+
+Las llamadas quedan en `~/.stackhelx/history/mcp.jsonl` (herramienta, duración y
+resultado, nunca argumentos ni salida). De ahí las leen el panel MCP de la
+interfaz y `stackhelx mcp-status`.
 
 ### Lo que el agente no puede hacer
 

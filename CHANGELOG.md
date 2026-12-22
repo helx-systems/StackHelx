@@ -4,6 +4,23 @@ Formato de [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
 Versionado semántico: la superficie pública son los comandos del CLI, el
 esquema de `stack.yaml` y las rutas de la API local.
 
+## [1.7.0] - Sin publicar
+
+Un agente puede arrancar el stack, leer por qué falló y apagarlo, sobre el mismo `serve` que ves en la interfaz.
+
+### Añadido
+
+- **`stackhelx_up`, `stackhelx_down` y `stackhelx_logs` (`mcp.py`):** el prompt para agentes ya nombraba las dos primeras y no existían. `up` espera a que el stack esté listo y, si falla, devuelve la causa con las últimas líneas del log. `down` responde cuando terminó de apagarse. Necesitan `stackhelx serve` abierto.
+- **Estado real en `stackhelx_status`:** el campo `live` trae el estado, puerto y URL de cada servicio. Antes solo devolvía la configuración.
+- `stackhelx mcp --port` para un `serve` en otro puerto, y `GET /api/projects/{pid}`.
+
+### Corregido
+
+- **`stackhelx_run` ocultaba el error (`scripts.py`):** el agente recibía solo el código de salida. Ahora recibe también el final de la salida.
+- **Un script podía colgar el MCP o leer sus mensajes:** ya no hereda el stdin del protocolo, y se detiene con todo su árbol a los `timeout` segundos (600 por defecto).
+- **El panel MCP marcaba siempre 0:** contaba en la memoria de otro proceso. Las llamadas se registran en disco, sin argumentos ni salida.
+- Los prompts para agentes nombraban `stackhelx_free`; la herramienta es `stackhelx_free_port`.
+
 ## [1.6.0] - 2026-11-21
 
 Salta de 1.1.4 a 1.6.0 porque los tags v1.2.0 a v1.5.2 ya existen en el repo, de la etapa en que se llamaba PortMaster; en PyPI, `stackhelx` pasa de 1.1.4 a 1.6.0.

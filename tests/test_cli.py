@@ -984,7 +984,6 @@ def test_mcp_status_cli():
     """El comando mcp-status muestra estadísticas de llamadas MCP sin reventar."""
     from stackhelx import mcp
 
-    mcp.clear_telemetry()
     mcp.record_tool_call("stackhelx_status", 15.0, "ok")
     resultado = runner.invoke(cli.app, ["mcp-status"])
     assert resultado.exit_code == 0

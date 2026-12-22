@@ -13,14 +13,15 @@ from stackhelx import cli, mcp, ports, runner, server
 
 
 @pytest.fixture(autouse=True)
-def reset_mcp_state():
-    with mcp._action_lock:
-        mcp._action_timestamps.clear()
-    mcp.clear_telemetry()
+def reset_mcp_state(tmp_path_factory, monkeypatch):
+    # Cada llamada queda registrada en disco: sin un hogar propio, la suite
+    # escribe en el del usuario. La variable es para los que lanzan otro proceso.
+    hogar = tmp_path_factory.mktemp("home")
+    monkeypatch.setattr(mcp.registry, "HOME", hogar)
+    monkeypatch.setenv("STACKHELX_HOME", str(hogar))
+    mcp._action_timestamps.clear()
     yield
-    with mcp._action_lock:
-        mcp._action_timestamps.clear()
-    mcp.clear_telemetry()
+    mcp._action_timestamps.clear()
 
 
 def test_mcp_initialize():
@@ -554,7 +555,6 @@ def test_mcp_action_budget_limit(monkeypatch):
 
 
 def test_mcp_telemetry_records_success(tmp_path):
-    mcp.clear_telemetry()
     (tmp_path / "stack.yaml").write_text("services:\n  api:\n    command: echo api\n", encoding="utf-8")
     req = {
         "jsonrpc": "2.0",
@@ -577,7 +577,6 @@ def test_mcp_telemetry_records_success(tmp_path):
 
 
 def test_mcp_telemetry_records_error_and_rate_limit():
-    mcp.clear_telemetry()
     # 1. Error de herramienta desconocida
     req_err = {
         "jsonrpc": "2.0",

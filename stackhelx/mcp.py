@@ -284,57 +284,44 @@ _MAX_ACTIONS_PER_WINDOW = 30
 _action_timestamps: collections.deque[float] = collections.deque()
 _action_lock = threading.Lock()
 
+# El registro de llamadas va a disco, con la rotacion de `history`. En memoria
+# solo lo veia este proceso, y quien lo muestra es otro: `serve`.
+_REGISTRO = "mcp"
 _MAX_TELEMETRY_EVENTS = 100
-_telemetry_events: collections.deque[dict[str, Any]] = collections.deque(maxlen=_MAX_TELEMETRY_EVENTS)
-_telemetry_lock = threading.Lock()
-_telemetry_counter: int = 0
-_telemetry_by_tool: dict[str, int] = collections.defaultdict(int)
 
 
 def record_tool_call(tool: str, duration_ms: float, status: str, summary: str = "") -> None:
-    """Registra una invocación de herramienta MCP en el buffer circular de telemetría."""
-    global _telemetry_counter
-    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    with _telemetry_lock:
-        _telemetry_counter += 1
-        _telemetry_by_tool[tool] += 1
-        _telemetry_events.appendleft(
-            {
-                "tool": tool,
-                "timestamp": now_iso,
-                "duration_ms": duration_ms,
-                "status": status,
-                "summary": summary[:200] if summary else "",
-            }
-        )
+    """Registra una llamada. Nunca los argumentos ni la salida: queda en disco."""
+    history.append(
+        _REGISTRO,
+        {
+            "tool": tool,
+            "duration_ms": duration_ms,
+            "status": status,
+            # Solo la primera linea: despues viene la salida del script o el log.
+            "summary": summary.partition("\n")[0][:200],
+            "process": os.getpid(),
+        },
+    )
 
 
 def get_telemetry() -> dict[str, Any]:
-    """Devuelve las estadísticas y llamadas recientes a herramientas MCP."""
-    now = time.monotonic()
-    with _action_lock, _telemetry_lock:
-        while _action_timestamps and _action_timestamps[0] < now - _ACTION_BUDGET_WINDOW:
-            _action_timestamps.popleft()
-        active_rate = len(_action_timestamps)
-
-        return {
-            "total_calls": _telemetry_counter,
-            "active_rate_per_min": active_rate,
-            "rate_limit_max": _MAX_ACTIONS_PER_WINDOW,
-            "by_tool": dict(_telemetry_by_tool),
-            "recent_events": list(_telemetry_events),
-        }
-
-
-def clear_telemetry() -> None:
-    """Limpia el buffer y contadores de telemetría (usado para tests)."""
-    global _telemetry_counter
-    with _action_lock:
-        _action_timestamps.clear()
-    with _telemetry_lock:
-        _telemetry_counter = 0
-        _telemetry_by_tool.clear()
-        _telemetry_events.clear()
+    """Las llamadas registradas por cualquier `stackhelx mcp` de este usuario."""
+    eventos = history.tail(_REGISTRO, history.MAX_ENTRIES)
+    desde = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=_ACTION_BUDGET_WINDOW)
+    # La cuota es por proceso, asi que sumar dos agentes daria 40/30.
+    recientes = collections.Counter(
+        e.get("process")
+        for e in eventos
+        if e["status"] != "rate_limited" and datetime.datetime.fromisoformat(e["timestamp"]) > desde
+    )
+    return {
+        "total_calls": len(eventos),
+        "active_rate_per_min": max(recientes.values(), default=0),
+        "rate_limit_max": _MAX_ACTIONS_PER_WINDOW,
+        "by_tool": dict(collections.Counter(e["tool"] for e in eventos)),
+        "recent_events": eventos[::-1][:_MAX_TELEMETRY_EVENTS],
+    }
 
 
 def _check_action_budget() -> None:

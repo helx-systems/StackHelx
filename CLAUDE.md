@@ -15,6 +15,8 @@ interfaz web local para gestionar varios proyectos.
 | `registry.py` | Proyectos conocidos por la interfaz, y el token de la API |
 | `docker.py` | Arranque y reinicio de Docker Desktop. Diagnosticar si esta arriba es de `doctor.py` |
 | `server.py` | API local en FastAPI |
+| `client.py` | Cliente de esa API para quien no es el navegador. Lo usa `mcp.py` |
+| `mcp.py` | Servidor MCP por stdio. No arranca procesos: `up` y `down` se los pide a `serve` |
 | `web/` | Interfaz: HTML, CSS y JS sin build |
 | `cli.py` | Comandos Typer (`stackhelx` / `shx`) |
 

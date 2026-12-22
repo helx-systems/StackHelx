@@ -242,23 +242,41 @@ coding assistants (Claude Desktop, Claude Code, Cursor, Gemini, Antigravity) to
 inspect stack status, execute tasks declared in `stack.yaml`, scan ports, and
 diagnose errors in real time.
 
-The nine exposed tools (available under `stackhelx_*` and legacy `portmaster_*`
-aliases):
+`up`, `down`, `logs`, and live status go through a running `stackhelx serve`, so
+whatever an agent starts shows up in the dashboard and you can stop it there. If
+`serve` is not running, those tools return an error that says how to open it;
+they never start it on their own. If your `serve` uses another port, pass it with
+`stackhelx mcp --port 7667`.
+
+The twelve exposed tools:
 
 | Tool | What it does |
 |---|---|
-| `stackhelx_status` | Status of services, registered projects, and ports |
+| `stackhelx_up` | Starts the stack and waits until it is ready, up to 50 seconds. On failure it returns the cause and the last log lines. A `starting` state means it is still booting, not that it failed |
+| `stackhelx_down` | Stops the stack and answers once it has stopped |
+| `stackhelx_logs` | Last log lines of the stack, optionally for one `service` |
+| `stackhelx_status` | Stack configuration, plus the real state of each service under `live` |
 | `stackhelx_doctor` | Environment diagnostics with actionable remediation per check |
 | `stackhelx_ports` | Scans specific ports or the ports declared by the stack |
 | `stackhelx_free_port` | Terminates the process holding a port |
 | `stackhelx_share` | Opens a public tunnel to a local port |
-| `stackhelx_run` | Runs a script or pipeline from `stack.yaml` |
+| `stackhelx_run` | Runs a script or pipeline from `stack.yaml` and returns its exit code and output (last 8,000 bytes). Stops it after `timeout` seconds, 600 by default |
 | `stackhelx_clean` | Cleans Docker resources |
 | `stackhelx_history` | Reads startup history for the project |
 | `stackhelx_init` | Freezes auto-detected services into a `stack.yaml` |
 
-Every tool accepts an optional `path` argument; when omitted, it operates on the
-current working directory.
+Project tools accept an optional `path` argument; when omitted, they operate on
+the current working directory. The nine tools that existed before 1.7 also answer
+to their legacy `portmaster_*` names.
+
+`stackhelx_up` registers the project if it was not registered, and runs the
+commands in its `stack.yaml` without the confirmation the CLI asks for: your MCP
+client's permission prompt is the only one. A stack started outside StackHelx is
+reported with its port and is not stopped.
+
+Calls are recorded in `~/.stackhelx/history/mcp.jsonl` (tool, duration, and
+result, never arguments or output). The dashboard's MCP panel and
+`stackhelx mcp-status` read them from there.
 
 ### Guardrails on agent actions
 

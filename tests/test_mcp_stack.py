@@ -2,6 +2,7 @@
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import textwrap
@@ -23,16 +24,21 @@ def esperar(condicion, segundos=20):
     return False
 
 
-@pytest.fixture
-def serve(tmp_path, monkeypatch, free_ports):
-    """Un `stackhelx serve` en su proceso, con registro propio. Devuelve su puerto."""
-    (puerto,) = free_ports(1)
-    hogar = tmp_path / "home"
-    monkeypatch.setenv("STACKHELX_HOME", str(hogar))
+@pytest.fixture(autouse=True)
+def hogar(tmp_path, monkeypatch):
+    """Registro propio, tambien para los tests sin `serve`: cada llamada deja su
+    linea en disco, y sin esto la dejaban en el del usuario."""
+    monkeypatch.setenv("STACKHELX_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("STACKHELX_TOKEN", TOKEN)
-    monkeypatch.setattr(registry, "HOME", hogar)
+    monkeypatch.setattr(registry, "HOME", tmp_path / "home")
+    mcp._action_timestamps.clear()
+
+
+@pytest.fixture
+def serve(hogar, monkeypatch, free_ports):
+    """Un `stackhelx serve` en su proceso. Devuelve su puerto."""
+    (puerto,) = free_ports(1)
     monkeypatch.setattr(mcp, "_server_port", puerto)
-    mcp.clear_telemetry()
     proc = subprocess.Popen(
         [sys.executable, "-m", "stackhelx", "serve", "--port", str(puerto), "--no-open"],
         stdout=subprocess.DEVNULL,
@@ -43,7 +49,6 @@ def serve(tmp_path, monkeypatch, free_ports):
         yield puerto
     finally:
         runner._terminate_tree(proc)
-        mcp.clear_telemetry()
 
 
 def _proyecto(tmp_path, puerto, codigo, nombre="demo"):
@@ -197,7 +202,6 @@ def test_logs_de_un_servicio_que_no_existe(serve, tmp_path, free_ports):
 
 def test_sin_serve_dice_como_abrirlo(tmp_path, free_ports, monkeypatch):
     puerto, libre = free_ports(2)
-    monkeypatch.setenv("STACKHELX_TOKEN", TOKEN)
     monkeypatch.setattr(mcp, "_server_port", libre)
     raiz = _proyecto(tmp_path, puerto, SANO)
 
@@ -208,6 +212,47 @@ def test_sin_serve_dice_como_abrirlo(tmp_path, free_ports, monkeypatch):
     texto, fallo = _llamar("stackhelx_status", path=str(raiz))
     datos = json.loads(texto)
     assert not fallo and datos["live"] is None and "stackhelx serve" in datos["live_note"]
+
+
+def test_el_panel_ve_las_llamadas_de_otro_proceso(serve, tmp_path, free_ports):
+    """Contaba en memoria: el agente llamaba y el panel, en `serve`, marcaba 0."""
+    (puerto,) = free_ports(1)
+    raiz = _proyecto(tmp_path, puerto, SANO)
+    peticiones = [
+        {"jsonrpc": "2.0", "id": n, "method": "tools/call",
+         "params": {"name": nombre, "arguments": {"path": str(raiz)}}}
+        for n, nombre in enumerate(("stackhelx_status", "stackhelx_status", "no_existe"))
+    ]
+    subprocess.run(
+        [sys.executable, "-m", "stackhelx", "mcp", "--port", str(serve)],
+        input="".join(json.dumps(p) + "\n" for p in peticiones),
+        capture_output=True, text=True, timeout=60, check=True,
+    )
+    visto = client.request("GET", "/api/mcp/activity", port=serve)
+    assert visto["total_calls"] == 3
+    assert visto["by_tool"] == {"stackhelx_status": 2, "no_existe": 1}
+    assert visto["active_rate_per_min"] == 3
+    assert visto["recent_events"][0]["status"] == "error", "el ultimo va primero"
+
+
+def test_el_registro_no_guarda_la_salida(serve, tmp_path, free_ports):
+    """Un log puede traer credenciales, y el registro queda en disco."""
+    (puerto,) = free_ports(1)
+    raiz = _proyecto(tmp_path, puerto, ROTO)
+    texto, fallo = _llamar("stackhelx_up", path=str(raiz))
+    assert fallo and "Últimas líneas del log" in texto
+    guardado = json.dumps(mcp.get_telemetry(), ensure_ascii=False)
+    assert "stackhelx_up" in guardado and "Últimas líneas del log" not in guardado
+
+
+def test_un_serve_lento_no_se_confunde_con_uno_cerrado():
+    with socket.socket() as mudo:  # acepta y nunca contesta
+        mudo.bind(("127.0.0.1", 0))
+        mudo.listen()
+        with pytest.raises(client.ServerError) as fallo:
+            client.request("GET", "/api/version", port=mudo.getsockname()[1], timeout=0.5)
+    assert "no respondió" in str(fallo.value)
+    assert "Ábrelo" not in str(fallo.value)
 
 
 def test_el_token_no_sale_por_un_proxy_del_entorno(serve):

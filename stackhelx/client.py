@@ -27,7 +27,7 @@ def request(
     path: str,
     body: dict[str, Any] | None = None,
     port: int = doctor.UI_PORT,
-    timeout: float = 10.0,
+    timeout: float = 30.0,
 ) -> dict[str, Any]:
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}{path}",
@@ -54,6 +54,9 @@ def request(
             pass
         raise ServerError(texto or str(exc), exc.code) from exc
     except (OSError, ValueError) as exc:
+        # Abierto pero lento no es cerrado: mandar a abrirlo seria otra pista falsa.
+        if isinstance(getattr(exc, "reason", exc), TimeoutError):
+            raise ServerError(f"StackHelx no respondió en {timeout:g}s en 127.0.0.1:{port}.") from exc
         raise ServerError(
             f"StackHelx no contesta en 127.0.0.1:{port}. "
             f"Ábrelo en una terminal con `stackhelx serve` y vuelve a intentar. ({exc})"

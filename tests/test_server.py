@@ -2071,7 +2071,6 @@ def test_project_conflicts_endpoint(client, tmp_path, free_ports):
 def test_mcp_activity_endpoint(client):
     from stackhelx import mcp
 
-    mcp.clear_telemetry()
     mcp.record_tool_call("stackhelx_doctor", 45.2, "ok", "ok (512 bytes)")
     res = client.get("/api/mcp/activity")
     assert res.status_code == 200

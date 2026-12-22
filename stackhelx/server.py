@@ -1089,6 +1089,11 @@ def create_app(token: str | None = None) -> FastAPI:
         imported = registry.import_data(paths_list)
         return {"imported": imported, "count": len(imported)}
 
+    # Despues de `/export`: declarada antes, se la llevaria como si fuera un pid.
+    @app.get("/api/projects/{pid}", dependencies=[quota("state", QUOTA_READ), Depends(require_token)])
+    def project(pid: str) -> dict:
+        return _project_view(_lookup(pid))
+
     @app.delete(
         "/api/projects/{pid}",
         dependencies=[quota("write", QUOTA_WRITE), Depends(require_token)],

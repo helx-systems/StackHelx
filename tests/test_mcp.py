@@ -1,23 +1,27 @@
 import json
+import re
 import subprocess
 import sys
 import textwrap
 import time
 
+import psutil
 import pytest
+from typer.testing import CliRunner
 
-from stackhelx import mcp, ports
+from stackhelx import cli, mcp, ports, runner, server
 
 
 @pytest.fixture(autouse=True)
-def reset_mcp_state():
-    with mcp._action_lock:
-        mcp._action_timestamps.clear()
-    mcp.clear_telemetry()
+def reset_mcp_state(tmp_path_factory, monkeypatch):
+    # Cada llamada queda registrada en disco: sin un hogar propio, la suite
+    # escribe en el del usuario. La variable es para los que lanzan otro proceso.
+    hogar = tmp_path_factory.mktemp("home")
+    monkeypatch.setattr(mcp.registry, "HOME", hogar)
+    monkeypatch.setenv("STACKHELX_HOME", str(hogar))
+    mcp._action_timestamps.clear()
     yield
-    with mcp._action_lock:
-        mcp._action_timestamps.clear()
-    mcp.clear_telemetry()
+    mcp._action_timestamps.clear()
 
 
 def test_mcp_initialize():
@@ -238,11 +242,156 @@ def test_un_script_ruidoso_no_ensucia_el_protocolo(tmp_path):
     )
 
     lineas = [line for line in done.stdout.splitlines() if line.strip()]
-    for linea in lineas:
-        json.loads(linea)  # cada linea de stdout tiene que ser una respuesta valida
-    assert [json.loads(line)["id"] for line in lineas] == [1, 2]
-    assert "RUIDO-EN-STDOUT" not in done.stdout, "la salida del script llego al protocolo"
-    assert "RUIDO-EN-STDOUT" in done.stderr, "la salida del script tiene que ir a stderr"
+    # Cada linea de stdout tiene que ser una respuesta valida: el ruido viaja
+    # adentro de la respuesta de `run`, no suelto entre dos.
+    respuestas = [json.loads(linea) for linea in lineas]
+    assert [r["id"] for r in respuestas] == [1, 2]
+    assert "RUIDO-EN-STDOUT" in respuestas[1]["result"]["content"][0]["text"]
+
+
+def _pedir_run(tmp_path, comando, **extra):
+    """Pide `stackhelx_run` a un MCP de verdad, con otra peticion esperando atras."""
+    (tmp_path / "tarea.py").write_text(textwrap.dedent(comando), encoding="utf-8")
+    (tmp_path / "stack.yaml").write_text(
+        "services:\n  web:\n    command: echo web\n"
+        f"scripts:\n  tarea: '\"{sys.executable}\" tarea.py'\n",
+        encoding="utf-8",
+    )
+    argumentos = {"script": "tarea", "path": str(tmp_path), **extra}
+    peticiones = [
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+         "params": {"name": "stackhelx_run", "arguments": argumentos}},
+        {"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {}},
+    ]
+    done = subprocess.run(
+        [sys.executable, "-m", "stackhelx.cli", "mcp"],
+        input="".join(json.dumps(p) + "\n" for p in peticiones),
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=60,
+        cwd=tmp_path,
+    )
+    respuestas = {r["id"]: r for r in map(json.loads, done.stdout.splitlines())}
+    assert set(respuestas) == {1, 2}, done.stderr
+    return respuestas[1]["result"]
+
+
+def test_mcp_run_le_muestra_al_agente_por_que_fallo(tmp_path):
+    """Recibia solo "codigo de salida 3": sabia que fallo y no por que."""
+    res = _pedir_run(
+        tmp_path,
+        """
+        import sys
+        print("por stdout")
+        print("la causa real", file=sys.stderr)
+        sys.exit(3)
+        """,
+    )
+    texto = res["content"][0]["text"]
+    assert "código de salida 3" in texto
+    assert "por stdout" in texto
+    assert "la causa real" in texto
+
+
+def test_mcp_run_recorta_y_conserva_el_final(tmp_path):
+    res = _pedir_run(
+        tmp_path,
+        """
+        print("EL-PRINCIPIO")
+        for n in range(5000):
+            print("relleno", n)
+        print("EL-FINAL")
+        """,
+    )
+    texto = res["content"][0]["text"]
+    assert "EL-FINAL" in texto, "el error de una corrida larga esta al final"
+    assert "EL-PRINCIPIO" not in texto
+    assert "recortada" in texto, "el agente tiene que saber que no lo ve todo"
+    assert len(texto) < 9000
+
+
+def test_un_script_no_se_come_las_peticiones_del_agente(tmp_path):
+    """El script heredaba el stdin del protocolo, y leerlo se llevaba lo que seguia.
+
+    La segunda peticion sale con el script ya corriendo. Mandadas juntas, Python
+    las lee por adelantado, el pipe queda vacio y el test da verde con el bug.
+    """
+    (tmp_path / "tarea.py").write_text(
+        "import pathlib, sys\n"
+        "pathlib.Path('corriendo').touch()\n"
+        "print('leido:', repr(sys.stdin.readline()))\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "stack.yaml").write_text(
+        "services:\n  web:\n    command: echo web\n"
+        f"scripts:\n  tarea: '\"{sys.executable}\" tarea.py'\n",
+        encoding="utf-8",
+    )
+    agente = subprocess.Popen(
+        [sys.executable, "-m", "stackhelx.cli", "mcp"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        cwd=tmp_path,
+    )
+
+    def mandar(peticion):
+        agente.stdin.write(json.dumps({"jsonrpc": "2.0", **peticion}) + "\n")
+        agente.stdin.flush()
+
+    try:
+        argumentos = {"script": "tarea", "path": str(tmp_path), "timeout": 10}
+        mandar({"id": 1, "method": "tools/call",
+                "params": {"name": "stackhelx_run", "arguments": argumentos}})
+        limite = time.monotonic() + 20
+        while not (tmp_path / "corriendo").exists():
+            assert time.monotonic() < limite, "el script no arranco"
+            time.sleep(0.05)
+        mandar({"id": 2, "method": "initialize"})
+        primera = json.loads(agente.stdout.readline())
+        assert "leido: ''" in primera["result"]["content"][0]["text"]
+        assert json.loads(agente.stdout.readline())["id"] == 2
+    finally:
+        runner._terminate_tree(agente)
+
+
+def test_mcp_run_corta_el_arbol_entero_al_vencer_el_plazo(tmp_path):
+    """El que hay que ver morir es el nieto: matar solo al shell lo dejaba vivo."""
+    res = _pedir_run(
+        tmp_path,
+        """
+        import os, pathlib, time
+        pathlib.Path("pid.txt").write_text(str(os.getpid()))
+        print("antes de colgarse", flush=True)
+        time.sleep(20)
+        """,
+        timeout=4,
+    )
+    assert res.get("isError") is True
+    assert "antes de colgarse" in res["content"][0]["text"]
+    pid = int((tmp_path / "pid.txt").read_text())
+    assert not psutil.pid_exists(pid), "el script sigue corriendo despues del plazo"
+
+
+def _nombres_en_el_prompt(texto):
+    return set(re.findall(r"stackhelx_[a-z_]*[a-z]", texto))
+
+
+def test_los_prompts_solo_nombran_herramientas_que_existen():
+    """El prompt mandaba al agente a `stackhelx_up`, que no existia."""
+    listado = mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    reales = {t["name"] for t in listado["result"]["tools"]}
+
+    cli_prompt = CliRunner().invoke(cli.app, ["mcp", "--prompt"]).output
+    js = (server.WEB / "app.js").read_text(encoding="utf-8")
+    web_prompt = js[js.index("function getMcpAgentPrompt") : js.index("function updateMcpSnippet")]
+
+    for origen in (cli_prompt, web_prompt):
+        nombrados = _nombres_en_el_prompt(origen)
+        assert nombrados, "el recorte no encontro el prompt"
+        assert nombrados <= reales, nombrados - reales
 
 
 def _pedir_clean(argumentos):
@@ -406,7 +555,6 @@ def test_mcp_action_budget_limit(monkeypatch):
 
 
 def test_mcp_telemetry_records_success(tmp_path):
-    mcp.clear_telemetry()
     (tmp_path / "stack.yaml").write_text("services:\n  api:\n    command: echo api\n", encoding="utf-8")
     req = {
         "jsonrpc": "2.0",
@@ -429,7 +577,6 @@ def test_mcp_telemetry_records_success(tmp_path):
 
 
 def test_mcp_telemetry_records_error_and_rate_limit():
-    mcp.clear_telemetry()
     # 1. Error de herramienta desconocida
     req_err = {
         "jsonrpc": "2.0",

@@ -841,6 +841,7 @@ def mcp_cmd(
         "-p",
         help="Print recommended system instructions for AI agents.",
     ),
+    server_port: int = typer.Option(7666, "--port", help="Port of the running `stackhelx serve`."),
 ) -> None:
     """Start the Model Context Protocol (MCP) server over stdio for AI agents."""
     if show_config:
@@ -858,11 +859,12 @@ def mcp_cmd(
         console.print(
             "You have access to StackHelx MCP tools (`stackhelx_*`). "
             "Use them to inspect port status (`stackhelx_ports`), diagnose environment issues (`stackhelx_doctor`), "
-            "free conflicting ports (`stackhelx_free`), start the project stack (`stackhelx_up`), "
-            "stop it (`stackhelx_down`), run declared scripts (`stackhelx_run`), and share services via HTTPS tunnels (`stackhelx_share`)."
+            "free conflicting ports (`stackhelx_free_port`), start the project stack (`stackhelx_up`), "
+            "check live state (`stackhelx_status`), read its logs (`stackhelx_logs`), stop it (`stackhelx_down`), "
+            "run declared scripts (`stackhelx_run`), and share services via HTTPS tunnels (`stackhelx_share`)."
         )
         return
-    mcp.serve_stdio()
+    mcp.serve_stdio(server_port)
 
 
 @app.command("version")

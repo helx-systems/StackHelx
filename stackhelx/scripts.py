@@ -6,12 +6,17 @@ import os
 import re
 import shlex
 import subprocess
+import tempfile
+import time
 from typing import Sequence
 
 from rich.console import Console
 
-from . import config, registry
+from . import config, registry, runner
 from .config import ConfigError, Stack
+
+# Lo que se le devuelve a un agente. El final y no el principio: ahi esta el error.
+MAX_SALIDA = 8000
 
 
 def build_script_env(stack: Stack) -> dict[str, str]:
@@ -84,6 +89,68 @@ def resolve(stack: Stack, name: str, _visto: tuple[str, ...] = ()) -> list[str]:
     return fuera
 
 
+def _comandos(stack: Stack, name: str, extra_args: Sequence[str] | None) -> list[str]:
+    """Los comandos del script listos para el shell, con los extra en el ultimo."""
+    if name not in stack.scripts:
+        known = ", ".join(stack.scripts) or "ninguno"
+        raise ConfigError(f"script desconocido: {name!r}. Definidos: {known}")
+    commands = resolve(stack, name)
+    if extra_args:
+        commands[-1] += " " + _entrecomillar(extra_args)
+    return commands
+
+
+def run_captured(
+    stack: Stack,
+    name: str,
+    extra_args: Sequence[str] | None = None,
+    timeout: float = 600.0,
+) -> tuple[int | None, str]:
+    """Como `run_script`, para quien no tiene terminal: devuelve codigo y salida.
+
+    El codigo es None si vencio `timeout`, que vale para el script entero.
+
+    A un archivo y no a un pipe: un script que deja algo corriendo de fondo le
+    hereda el pipe, y esperar el EOF colgaba a quien llama hasta que ese algo
+    muriera. Con un archivo se espera al comando y nada mas.
+    """
+    env = build_script_env(stack)
+    env.pop("FORCE_COLOR", None)
+    env["NO_COLOR"] = "1"
+    limite = time.monotonic() + timeout
+    code: int | None = 0
+    with tempfile.TemporaryFile() as salida:
+        for cmd in _comandos(stack, name, extra_args):
+            salida.write(f"$ {cmd}\n".encode())
+            salida.flush()
+            proc = subprocess.Popen(
+                cmd,
+                shell=True,
+                cwd=stack.root,
+                env=env,
+                # El stdin de quien llama puede ser un protocolo, y un script
+                # que lo lea se lleva los mensajes que siguen.
+                stdin=subprocess.DEVNULL,
+                stdout=salida,
+                stderr=subprocess.STDOUT,
+            )
+            try:
+                code = proc.wait(timeout=max(0.0, limite - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                code = None
+            finally:
+                # No hace nada si ya termino. Cubre el plazo y un Ctrl-C.
+                runner._terminate_tree(proc)
+            if code != 0:
+                break
+        total = salida.seek(0, os.SEEK_END)
+        salida.seek(max(0, total - MAX_SALIDA))
+        texto = salida.read().decode("utf-8", errors="replace")
+    if total > MAX_SALIDA:
+        texto = f"[salida recortada: ultimos {MAX_SALIDA} de {total} bytes]\n{texto}"
+    return code, texto
+
+
 def run_script(
     stack: Stack,
     name: str,
@@ -95,17 +162,10 @@ def run_script(
     Retorna el codigo de salida del comando (0 si todos terminan con exito).
     """
     console = console or Console()
-    if name not in stack.scripts:
-        known = ", ".join(stack.scripts) or "ninguno"
-        raise ConfigError(f"script desconocido: {name!r}. Definidos: {known}")
-
-    commands = resolve(stack, name)
+    commands = _comandos(stack, name, extra_args)
     env = build_script_env(stack)
-    extra_str = (" " + _entrecomillar(extra_args)) if extra_args else ""
 
-    for idx, cmd in enumerate(commands):
-        # Si es el ultimo comando del pipeline, le pasamos los extra_args
-        full_cmd = (cmd + extra_str) if (idx == len(commands) - 1 and extra_str) else cmd
+    for idx, full_cmd in enumerate(commands):
         console.print(f"[bold cyan]$[/] [dim]{full_cmd}[/]")
         res = subprocess.run(
             full_cmd,

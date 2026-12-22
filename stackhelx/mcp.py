@@ -136,7 +136,10 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
                     },
                     {
                         "name": "stackhelx_run",
-                        "description": "Ejecuta un script o pipeline de tareas definido en el stack.yaml del proyecto.",
+                        "description": (
+                            "Ejecuta un script o pipeline de tareas definido en el stack.yaml del proyecto "
+                            "y devuelve su código de salida y el final de su salida."
+                        ),
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -145,6 +148,10 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
                                     "type": "array",
                                     "items": {"type": "string"},
                                     "description": "Argumentos extra opcionales",
+                                },
+                                "timeout": {
+                                    "type": "number",
+                                    "description": "Segundos antes de detenerlo (default: 600)",
                                 },
                             },
                             "required": ["script"],
@@ -385,8 +392,11 @@ def _execute_tool(name: str, args: dict[str, Any]) -> str:
         script_name = args["script"]
         extra = args.get("args") or []
         stack = detect.stack_for(cwd)
-        code = scripts.run_script(stack, script_name, extra_args=extra)
-        return f"Script '{script_name}' finalizado con código de salida {code}."
+        plazo = float(args.get("timeout") or 600)
+        code, salida = scripts.run_captured(stack, script_name, extra_args=extra, timeout=plazo)
+        if code is None:
+            raise RuntimeError(f"'{script_name}' no terminó en {plazo:g}s y se detuvo.\n{salida}")
+        return f"Script '{script_name}' finalizado con código de salida {code}.\n{salida}"
 
     if name in ("stackhelx_clean", "portmaster_clean"):
         # Los volumenes no, y no por el esquema sino aca: un agente puede mandar

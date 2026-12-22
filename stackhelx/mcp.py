@@ -424,7 +424,9 @@ def _down(stack: config.Stack) -> str:
             )
     texto = f"{stack.name} apagado." if corria else f"{stack.name} no estaba corriendo."
     for s in vista["services"]:
-        if s["occupant"]:
+        # Que conteste, y no solo que el bind falle: en Linux y macOS el puerto
+        # queda unos segundos en TIME_WAIT, y eso no es un proceso ajeno.
+        if s["occupant"] and ports.accepts(s["port"]):
             texto += (
                 f"\nEl puerto {s['port']} ({s['name']}) sigue ocupado por "
                 f"{s['occupant']['name']} (pid {s['occupant']['pid']}), que no es de este stack."

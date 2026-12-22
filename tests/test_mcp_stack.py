@@ -62,10 +62,23 @@ def _proyecto(tmp_path, puerto, codigo, nombre="demo"):
     return raiz
 
 
+# A mano y no con `http.server`, que resuelve DNS entre el bind y el listen: en
+# macOS se cuelga mas de 20 segundos. Mismo motivo que en `test_runner.py`.
 SANO = """
-    import http.server, sys
+    import socket, sys
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", int(sys.argv[1])))
+    s.listen()
     print("arriba el servidor", flush=True)
-    http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), http.server.SimpleHTTPRequestHandler).serve_forever()
+    while True:
+        conn, _ = s.accept()
+        try:
+            conn.recv(4096)
+            conn.sendall(b"HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\nok")
+        except OSError:
+            pass
+        conn.close()
 """
 ROTO = """
     import sys
@@ -121,7 +134,9 @@ def test_un_agente_arranca_diagnostica_y_apaga(serve, tmp_path, free_ports):
         texto, fallo = pedir("stackhelx_down", path=str(bueno))
         assert not fallo, texto
         # Sin esperar: `down` contesta cuando termino, no cuando lo pidio.
-        assert ports.is_free(sano)
+        # Que nadie conteste. `is_free` ademas pide el bind, y en macOS el puerto
+        # queda en TIME_WAIT aunque el proceso ya no este.
+        assert not ports.accepts(sano)
     finally:
         agente.stdin.close()
         agente.wait(10)
@@ -191,6 +206,25 @@ def test_down_avisa_si_el_puerto_es_de_otro(serve, tmp_path, free_ports):
         assert ajeno.poll() is None, "apagar el stack no puede matar lo que no arranco"
     finally:
         runner._terminate_tree(ajeno)
+
+
+def test_down_no_acusa_a_nadie_por_un_puerto_en_time_wait(serve, tmp_path, free_ports):
+    """El bind falla unos segundos despues de cerrar, sin ningun proceso atras."""
+    (puerto,) = free_ports(1)
+    raiz = _proyecto(tmp_path, puerto, SANO)
+    client.request("POST", "/api/projects", {"path": str(raiz)}, port=serve)
+    with socket.socket() as servidor:
+        servidor.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        servidor.bind(("127.0.0.1", puerto))
+        servidor.listen()
+        with socket.create_connection(("127.0.0.1", puerto)) as cliente:
+            conexion, _ = servidor.accept()
+            conexion.close()  # el que cierra primero se queda con el TIME_WAIT
+            cliente.recv(1)
+    if os.name == "posix":
+        assert not ports.is_free(puerto), "sin TIME_WAIT este test no prueba nada"
+    texto, fallo = _llamar("stackhelx_down", path=str(raiz))
+    assert not fallo and "ocupado" not in texto, texto
 
 
 def test_logs_de_un_servicio_que_no_existe(serve, tmp_path, free_ports):

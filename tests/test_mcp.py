@@ -9,7 +9,7 @@ import psutil
 import pytest
 from typer.testing import CliRunner
 
-from stackhelx import cli, mcp, ports, server
+from stackhelx import cli, mcp, ports, runner, server
 
 
 @pytest.fixture(autouse=True)
@@ -311,9 +311,49 @@ def test_mcp_run_recorta_y_conserva_el_final(tmp_path):
 
 
 def test_un_script_no_se_come_las_peticiones_del_agente(tmp_path):
-    """El script heredaba el stdin del protocolo, y leerlo se llevaba lo que seguia."""
-    res = _pedir_run(tmp_path, "import sys; print('leido:', repr(sys.stdin.read()))")
-    assert "leido: ''" in res["content"][0]["text"]
+    """El script heredaba el stdin del protocolo, y leerlo se llevaba lo que seguia.
+
+    La segunda peticion sale con el script ya corriendo. Mandadas juntas, Python
+    las lee por adelantado, el pipe queda vacio y el test da verde con el bug.
+    """
+    (tmp_path / "tarea.py").write_text(
+        "import pathlib, sys\n"
+        "pathlib.Path('corriendo').touch()\n"
+        "print('leido:', repr(sys.stdin.readline()))\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "stack.yaml").write_text(
+        "services:\n  web:\n    command: echo web\n"
+        f"scripts:\n  tarea: '\"{sys.executable}\" tarea.py'\n",
+        encoding="utf-8",
+    )
+    agente = subprocess.Popen(
+        [sys.executable, "-m", "stackhelx.cli", "mcp"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        cwd=tmp_path,
+    )
+
+    def mandar(peticion):
+        agente.stdin.write(json.dumps({"jsonrpc": "2.0", **peticion}) + "\n")
+        agente.stdin.flush()
+
+    try:
+        argumentos = {"script": "tarea", "path": str(tmp_path), "timeout": 10}
+        mandar({"id": 1, "method": "tools/call",
+                "params": {"name": "stackhelx_run", "arguments": argumentos}})
+        limite = time.monotonic() + 20
+        while not (tmp_path / "corriendo").exists():
+            assert time.monotonic() < limite, "el script no arranco"
+            time.sleep(0.05)
+        mandar({"id": 2, "method": "initialize"})
+        primera = json.loads(agente.stdout.readline())
+        assert "leido: ''" in primera["result"]["content"][0]["text"]
+        assert json.loads(agente.stdout.readline())["id"] == 2
+    finally:
+        runner._terminate_tree(agente)
 
 
 def test_mcp_run_corta_el_arbol_entero_al_vencer_el_plazo(tmp_path):

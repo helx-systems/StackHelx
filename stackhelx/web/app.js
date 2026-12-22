@@ -2766,8 +2766,8 @@ const MCP_CONFIGS = {
 
 function getMcpAgentPrompt() {
   return tr(
-    "You have access to StackHelx MCP tools (`stackhelx_*`). Use them to inspect port status (`stackhelx_ports`), diagnose environment issues (`stackhelx_doctor`), free occupied ports (`stackhelx_free_port`), run declared scripts (`stackhelx_run`), and share services via HTTPS tunnels (`stackhelx_share`).",
-    "Tienes a tu disposición las herramientas MCP de StackHelx (`stackhelx_*`). Úsalas para inspeccionar el estado de puertos (`stackhelx_ports`), diagnosticar problemas de entorno (`stackhelx_doctor`), liberar puertos tomados (`stackhelx_free_port`), ejecutar scripts declarados (`stackhelx_run`) y compartir servicios vía túneles HTTPS (`stackhelx_share`).",
+    "You have access to StackHelx MCP tools (`stackhelx_*`). Use them to inspect port status (`stackhelx_ports`), diagnose environment issues (`stackhelx_doctor`), free occupied ports (`stackhelx_free_port`), start the project stack (`stackhelx_up`), check live state (`stackhelx_status`), read its logs (`stackhelx_logs`), stop it (`stackhelx_down`), run declared scripts (`stackhelx_run`), and share services via HTTPS tunnels (`stackhelx_share`).",
+    "Tienes a tu disposición las herramientas MCP de StackHelx (`stackhelx_*`). Úsalas para inspeccionar el estado de puertos (`stackhelx_ports`), diagnosticar problemas de entorno (`stackhelx_doctor`), liberar puertos tomados (`stackhelx_free_port`), levantar el stack del proyecto (`stackhelx_up`), ver su estado real (`stackhelx_status`), leer sus logs (`stackhelx_logs`), apagarlo (`stackhelx_down`), ejecutar scripts declarados (`stackhelx_run`) y compartir servicios vía túneles HTTPS (`stackhelx_share`).",
   );
 }
 

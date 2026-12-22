@@ -11,10 +11,11 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from . import (
     __version__,
+    client,
     config,
     detect,
     docker,
@@ -30,6 +31,16 @@ from . import (
 # un tunel es lo unico que este servidor deja fuera de su propio proceso, y del
 # otro lado no hay nadie mirando la pantalla.
 _tuneles: list[tunnel.Tunnel] = []
+
+
+# Donde escucha el `stackhelx serve` que es dueño de los procesos. El MCP no
+# arranca nada por su cuenta: asi lo que levanta un agente se ve y se apaga desde
+# la interfaz, y no muere con la sesion del agente.
+_server_port = doctor.UI_PORT
+
+# Cuanto espera `up` y `down` antes de contestar que sigue en marcha. Debajo de
+# los 60s con los que varios clientes MCP dan por muerta una llamada.
+ESPERA = 50.0
 
 
 def cerrar_tuneles() -> None:
@@ -76,11 +87,50 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
                 "tools": [
                     {
                         "name": "stackhelx_status",
-                        "description": "Obtiene el estado de los servicios, proyectos y puertos de StackHelx.",
+                        "description": (
+                            "Configuración del stack y, en `live`, el estado real de cada servicio."
+                        ),
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "path": {"type": "string", "description": "Ruta opcional al proyecto"}
+                            },
+                        },
+                    },
+                    {
+                        "name": "stackhelx_up",
+                        "description": (
+                            "Arranca el stack del proyecto en orden y espera a que esté listo. Si falla, "
+                            "devuelve la causa y las últimas líneas del log. Si responde \"starting\", "
+                            "sigue en marcha: consulta stackhelx_status."
+                        ),
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string", "description": "Ruta opcional al proyecto"},
+                                "profile": {"type": "string", "description": "Perfil opcional de stack.yaml"},
+                            },
+                        },
+                    },
+                    {
+                        "name": "stackhelx_down",
+                        "description": "Apaga el stack del proyecto y responde cuando terminó de apagarse.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string", "description": "Ruta opcional al proyecto"}
+                            },
+                        },
+                    },
+                    {
+                        "name": "stackhelx_logs",
+                        "description": "Devuelve las últimas líneas de log del stack arrancado con StackHelx.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string", "description": "Ruta opcional al proyecto"},
+                                "service": {"type": "string", "description": "Solo las de este servicio"},
+                                "lines": {"type": "integer", "description": "Cantidad de líneas (default: 50, máximo: 500)"},
                             },
                         },
                     },
@@ -299,6 +349,104 @@ def _check_action_budget() -> None:
         _action_timestamps.append(now)
 
 
+def _api(method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+    return client.request(method, path, body, port=_server_port)
+
+
+def _vista(pid: str) -> dict[str, Any]:
+    try:
+        return _api("GET", f"/api/projects/{pid}")
+    except client.ServerError as exc:
+        if exc.status == 404:
+            raise client.ServerError(
+                "Este proyecto no está registrado en StackHelx. `stackhelx_up` lo registra al arrancarlo.",
+                404,
+            ) from exc
+        raise
+
+
+def _esperar(pid: str, listo: Callable[[str], bool]) -> dict[str, Any]:
+    """Sondea hasta que `listo` acepte el estado o venza ESPERA. Quien llama mira cuál fue."""
+    limite = time.monotonic() + ESPERA
+    while True:
+        vista = _vista(pid)
+        if listo(vista["state"]) or time.monotonic() >= limite:
+            return vista
+        time.sleep(0.5)
+
+
+def _resumen(vista: dict[str, Any]) -> dict[str, Any]:
+    """De la vista de la interfaz, lo que un agente usa para decidir."""
+    return {
+        "state": vista["state"],
+        "error": vista["error"],
+        "profile": vista["profile"],
+        "services": [
+            {
+                "name": s["name"],
+                "state": s["state"],
+                "port": s["port"],
+                "url": (s["url"] or f"http://localhost:{s['port']}") if s["openable"] else None,
+                "occupant": s["occupant"],
+            }
+            for s in vista["services"]
+        ],
+        "external_ports": vista["external_ports"],
+    }
+
+
+def _logs(pid: str, service: str | None = None, lines: int = 50) -> str:
+    textos = [item["text"] for item in _api("GET", f"/api/projects/{pid}/logs")["lines"]]
+    if service:
+        textos = [t for t in textos if t.partition("|")[0].strip() == service]
+    return "\n".join(textos[-max(1, min(lines, 500)):])
+
+
+def _up(stack: config.Stack, profile: str | None) -> str:
+    # Registrar es idempotente, y la respuesta ya trae el estado.
+    vista = _api("POST", "/api/projects", {"path": str(stack.root)})
+    pid = vista["id"]
+    if vista["state"] not in ("starting", "running", "external"):
+        _api("POST", f"/api/projects/{pid}/up", {"profile": profile})
+    vista = _esperar(pid, lambda estado: estado != "starting")
+    if vista["state"] not in ("starting", "running", "external"):
+        causa = vista["error"] or "el stack terminó apenas arrancó"
+        raise RuntimeError(f"{causa}\n\nÚltimas líneas del log:\n{_logs(pid)}")
+    return json.dumps(_resumen(vista), indent=2, ensure_ascii=False)
+
+
+def _down(stack: config.Stack) -> str:
+    pid = registry.project_id(stack.root.resolve())
+    vista = _vista(pid)
+    if vista["state"] == "external":
+        puertos = [s["port"] for s in vista["services"] if s["external"]] + vista["external_ports"]
+        raise RuntimeError(
+            f"{stack.name} se inició fuera de StackHelx (puertos {puertos}) y no se apaga desde aquí. "
+            "Ciérralo donde se inició o usa `stackhelx_free_port`."
+        )
+    corria = vista["state"] != "stopped" or any(s["state"] != "stopped" for s in vista["services"])
+    if corria:
+        if vista["state"] != "stopping":
+            _api("POST", f"/api/projects/{pid}/down")
+        # Solo "stopped" vale: cancelar un arranque pasa antes por "error", con
+        # el apagado todavia en curso.
+        vista = _esperar(pid, lambda estado: estado == "stopped")
+        if vista["state"] != "stopped":
+            raise RuntimeError(
+                f"{stack.name} sigue apagándose después de {ESPERA:g}s. Consulta `stackhelx_status`."
+            )
+    texto = f"{stack.name} apagado." if corria else f"{stack.name} no estaba corriendo."
+    for s in vista["services"]:
+        if s["occupant"]:
+            texto += (
+                f"\nEl puerto {s['port']} ({s['name']}) sigue ocupado por "
+                f"{s['occupant']['name']} (pid {s['occupant']['pid']}), que no es de este stack."
+            )
+        elif s["state"] != "stopped":
+            texto += f"\n{s['name']} sigue activo: {s['state']}."
+    return texto
+
+
 def _execute_tool(name: str, args: dict[str, Any]) -> str:
     _check_action_budget()
     cwd = Path(args.get("path") or Path.cwd())
@@ -322,7 +470,28 @@ def _execute_tool(name: str, args: dict[str, Any]) -> str:
             "scripts": list(stack.scripts.keys()),
             "registered_projects": [str(p) for p in registered_paths],
         }
+        # La configuracion sale del disco y sirve sin servidor. El estado no, y
+        # tiene que decir que falta en vez de parecer un stack apagado.
+        try:
+            data["live"] = _resumen(_vista(registry.project_id(stack.root.resolve())))
+        except client.ServerError as exc:
+            data["live"] = None
+            data["live_note"] = str(exc)
         return json.dumps(data, indent=2)
+
+    if name == "stackhelx_up":
+        return _up(detect.stack_for(cwd), args.get("profile"))
+
+    if name == "stackhelx_down":
+        return _down(detect.stack_for(cwd))
+
+    if name == "stackhelx_logs":
+        stack = detect.stack_for(cwd)
+        service = args.get("service")
+        if service and service not in stack.services:
+            raise ValueError(f"servicio desconocido: {service!r}. Definidos: {', '.join(stack.services)}")
+        salida = _logs(registry.project_id(stack.root.resolve()), service, int(args.get("lines") or 50))
+        return salida or "Sin líneas de log: el stack no se arrancó desde StackHelx."
 
     if name in ("stackhelx_doctor", "portmaster_doctor"):
         results = doctor.run(cwd)
@@ -449,7 +618,7 @@ def _reservar_stdout():
     return os.fdopen(copia, "w", encoding="utf-8", buffering=1)
 
 
-def serve_stdio() -> None:
+def serve_stdio(server_port: int = doctor.UI_PORT) -> None:
     """Bucle principal de servidor MCP sobre stdio.
 
     Al terminar cierra los tuneles que abrio, por el mismo motivo que
@@ -458,6 +627,8 @@ def serve_stdio() -> None:
     pantalla que lo dijera. Aca es peor que en la interfaz, porque del otro lado
     no hay nadie mirando.
     """
+    global _server_port
+    _server_port = server_port
     protocolo = _reservar_stdout()
     try:
         for line in sys.stdin:

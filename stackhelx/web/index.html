@@ -192,7 +192,7 @@
           <button class="btn btn--primary" type="submit" data-en="Register" data-es="Registrar">Register</button>
         </div>
         <div class="enroll__tools">
-          <a class="btn btn--quiet" id="btn-export" href="/api/projects/export" download="stackhelx-projects.json" data-en="Export projects" data-es="Exportar proyectos">Export projects</a>
+          <button class="btn btn--quiet" type="button" id="btn-export" data-en="Export projects" data-es="Exportar proyectos">Export projects</button>
           <button class="btn btn--quiet" type="button" id="btn-import" data-en="Import JSON" data-es="Importar JSON">Import JSON</button>
           <span class="tools__docker" id="docker-state" hidden></span>
           <button class="btn btn--quiet" type="button" id="btn-docker" hidden></button>
@@ -397,6 +397,7 @@
       ></span>
     </footer>
 
+    <p class="offline" id="offline" role="alert" hidden></p>
     <p class="flash" id="flash" role="alert" hidden></p>
 
     <template id="tpl-project">

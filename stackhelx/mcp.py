@@ -516,6 +516,11 @@ def _execute_tool(name: str, args: dict[str, Any]) -> str:
             return f"El puerto {port} ya esta libre."
         if status.pid is None:
             return f"El puerto {port} esta ocupado por un proceso que no es visible con estos permisos."
+        if tunnel.sirve_stackhelx(port):
+            raise ValueError(
+                f"el puerto {port} es de un `stackhelx serve`: cerrarlo deja sin dueño "
+                "los stacks y los túneles que tiene abiertos."
+            )
         # El pid y el create_time que vio el escaneo. Aca iba `kill(port)`, o sea
         # el numero de puerto en el lugar del pid: liberar el 3000 mataba al
         # proceso 3000, que no tiene nada que ver. El create_time es la
@@ -572,7 +577,13 @@ def _execute_tool(name: str, args: dict[str, Any]) -> str:
         return f"Docker prune: {'éxito' if ok else 'fallo'} - {msg}"
 
     if name in ("stackhelx_history", "portmaster_history"):
-        pid = registry.project_id(cwd)
+        # El mismo id que guarda `serve`: la raiz del stack, resuelta. Con el
+        # stack.yaml roto el historial sirve igual, y ahi queda la carpeta.
+        try:
+            raiz = detect.stack_for(cwd).root
+        except config.ConfigError:
+            raiz = cwd
+        pid = registry.project_id(raiz.resolve())
         limit = int(args.get("limit", 5))
         entries = history.read(pid, limit=limit)
         return json.dumps({"project_id": pid, "entries": entries}, indent=2)

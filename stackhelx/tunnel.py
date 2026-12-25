@@ -78,8 +78,6 @@ def sirve_stackhelx(port: int) -> bool:
     return ("stackhelx" in linea or "portmaster" in linea) and "serve" in linea
 
 
-sirve_portmaster = sirve_stackhelx
-
 
 def start_tunnel(
     port: int,

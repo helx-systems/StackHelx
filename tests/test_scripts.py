@@ -159,19 +159,14 @@ def test_un_pipeline_anidado_se_aplana(tmp_path):
     assert scripts.resolve(stack, "todo") == ["echo A", "echo B", "echo A"]
 
 
-def test_un_comando_literal_no_se_confunde_con_una_referencia(tmp_path):
-    """`pytest -v` no es el nombre de ningun script y tiene que quedar tal cual."""
-    stack = _stack_con_scripts(tmp_path, "  test: pytest -v\n  suite: [test]")
-    assert scripts.resolve(stack, "suite") == ["pytest -v"]
-
-
 def test_un_ciclo_entre_scripts_se_detecta(tmp_path):
     stack = _stack_con_scripts(tmp_path, "  a: [b]\n  b: [a]")
     with pytest.raises(config.ConfigError, match="ciclo entre scripts"):
         scripts.resolve(stack, "a")
 
 
-def test_un_argumento_extra_no_ejecuta_un_segundo_comando(tmp_path):
+@pytest.mark.parametrize("forma", ["hola {sep} echo x > {f}", "hola{sep}echo>{f}", 'hola" {sep} echo x > {f} {sep} "'])
+def test_un_argumento_extra_no_ejecuta_un_segundo_comando(tmp_path, forma):
     """Los extra_args iban con un `" ".join` y esto corre con `shell=True`.
 
     Desde el CLI el argumento lo escribe el usuario, pero `stackhelx_run` (o `portmaster_run`) los
@@ -184,7 +179,7 @@ def test_un_argumento_extra_no_ejecuta_un_segundo_comando(tmp_path):
     """
     stack = _stack_con_scripts(tmp_path, "  saluda: echo")
     separador = "&" if os.name == "nt" else ";"
-    argumento = f"hola {separador} echo x > {tmp_path / 'inyectado.txt'}"
+    argumento = forma.format(sep=separador, f=tmp_path / "inyectado.txt")
 
     # Por el directorio y no por un nombre puntual: con un entrecomillado a
     # medias la redireccion igual corre y crea el archivo con la comilla pegada

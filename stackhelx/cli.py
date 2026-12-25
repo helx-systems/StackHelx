@@ -8,10 +8,12 @@ from pathlib import Path
 import psutil
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from . import (
     __version__,
+    client,
     config,
     detect,
     docker,
@@ -56,7 +58,7 @@ def ports_cmd(
         try:
             stack = detect.stack_for(Path.cwd())
         except config.ConfigError as exc:
-            err.print(f"{exc}\nPass ports as arguments: stackhelx ports 3000 8080")
+            err.print(f"{escape(str(exc))}\nPass ports as arguments: stackhelx ports 3000 8080")
             raise typer.Exit(1)
         port = stack.ports()
         if not port:
@@ -113,7 +115,7 @@ def _release(
     if expected_pid is None:
         console.print(f"Port {port} occupied by PID {status.pid} ([bold]{status.name}[/])")
         if status.cmdline:
-            console.print(f"  [dim]{status.cmdline}[/]")
+            console.print(f"  [dim]{escape(status.cmdline)}[/]")
 
         if not yes and not typer.confirm(f"Close PID {status.pid}?"):
             return False
@@ -121,7 +123,7 @@ def _release(
     try:
         ports.kill(target_pid, target_create_time, force=force, port=port)
     except ports.KillRefused as exc:
-        err.print(f"Refused: {exc}")
+        err.print(f"Refused: {escape(str(exc))}")
         return False
     except psutil.NoSuchProcess:
         pass
@@ -205,7 +207,7 @@ def _confirm_detected(services: list[config.Service], yes: bool) -> bool:
     table = Table(box=None, pad_edge=False, show_header=False)
     for service in services:
         port = str(service.port) if service.port else "[dim]on startup[/]"
-        table.add_row(f"  [bold]{service.name}[/]", service.command, port)
+        table.add_row(f"  [bold]{service.name}[/]", escape(service.command), port)
     console.print(table)
     console.print("[dim]To freeze into an editable file: stackhelx init[/]")
     return yes or typer.confirm("Start?", default=True)
@@ -268,7 +270,7 @@ def _levantar(
         stack = detect.stack_for(root)
         services = stack.resolve(profile)
     except config.ConfigError as exc:
-        err.print(str(exc))
+        err.print(str(exc), markup=False)
         raise typer.Exit(1)
 
     console.print(f"[bold]{stack.name}[/] [dim]{stack.path}[/]")
@@ -283,7 +285,7 @@ def _levantar(
     try:
         engine.up(profile)
     except runner.StartupError as exc:
-        err.print(f"Startup failed: {exc}")
+        err.print(f"Startup failed: {escape(str(exc))}")
         raise typer.Exit(1)
 
     if all(p.service.detached for p in engine.procs):
@@ -326,14 +328,14 @@ def _correr_stops(apagables: list[config.Service]) -> int:
     """Run `stop:` commands in the given order. Returns how many failed."""
     fallaron = 0
     for service in apagables:
-        console.print(f"[dim]{service.name} | $ {service.stop}[/]")
+        console.print(f"[dim]{service.name} | $ {escape(service.stop)}[/]")
         done = runner.run_stop(service)
         if done is None:
             err.print(f"{service.name}: shutdown timed out after {runner.STOP_TIMEOUT}s")
             fallaron += 1
             continue
         for line in (done.stdout or "").splitlines():
-            console.print(f"[dim]{service.name} |[/] {line.rstrip()}")
+            console.print(f"[dim]{service.name} |[/] {escape(line.rstrip())}")
         if done.returncode != 0:
             err.print(f"{service.name}: shutdown failed with exit code {done.returncode}")
             fallaron += 1
@@ -349,7 +351,7 @@ def down_cmd(
         stack = detect.stack_for(Path.cwd())
         services = stack.resolve(profile)
     except config.ConfigError as exc:
-        err.print(str(exc))
+        err.print(str(exc), markup=False)
         raise typer.Exit(1)
 
     console.print(f"[bold]{stack.name}[/] [dim]{stack.path}[/]")
@@ -381,7 +383,7 @@ def switch_cmd(
         stack = detect.stack_for(root)
         services = stack.resolve(profile)
     except config.ConfigError as exc:
-        err.print(f"{root}: {exc}")
+        err.print(f"{root}: {escape(str(exc))}")
         raise typer.Exit(1)
 
     for rival in _rivales(root, services):
@@ -391,7 +393,7 @@ def switch_cmd(
 
 
 def _resolver_proyecto(nombre: str) -> Path:
-    """Resolve a registered project by folder name or path."""
+    """Resolve a registered project by stack name, folder name or path."""
     conocidos = registry.paths()
     if not conocidos:
         err.print("No registered projects. Register one with: stackhelx add .")
@@ -401,7 +403,9 @@ def _resolver_proyecto(nombre: str) -> Path:
     if candidato.is_dir() and candidato.resolve() in conocidos:
         return candidato.resolve()
 
-    iguales = [p for p in conocidos if p.name.lower() == nombre.lower()]
+    # El `name:` del stack.yaml es el que muestran la interfaz y `list`.
+    buscado = nombre.lower()
+    iguales = [p for p in conocidos if buscado in (p.name.lower(), registry.name_of(p).lower())]
     if len(iguales) == 1:
         return iguales[0]
     if iguales:
@@ -410,7 +414,7 @@ def _resolver_proyecto(nombre: str) -> Path:
 
     err.print(
         f"'{nombre}' is not a registered project. "
-        f"Known: {', '.join(sorted(p.name for p in conocidos))}"
+        f"Known: {', '.join(sorted(registry.name_of(p) for p in conocidos))}"
     )
     raise typer.Exit(1)
 
@@ -430,7 +434,7 @@ def _bajar(root: Path) -> None:
         stack = detect.stack_for(root)
         apagables = [s for s in reversed(stack.resolve()) if s.stop]
     except config.ConfigError as exc:
-        err.print(f"[dim]{root.name}: could not read stack to stop it ({exc})[/]")
+        err.print(f"[dim]{root.name}: could not read stack to stop it ({escape(str(exc))})[/]")
         return
     if not apagables:
         return
@@ -455,7 +459,7 @@ def open_cmd(
         try:
             stack = detect.stack_for(Path.cwd())
         except config.ConfigError as exc:
-            err.print(f"{exc}\nPass the port as an argument: stackhelx open 3000")
+            err.print(f"{escape(str(exc))}\nPass the port as an argument: stackhelx open 3000")
             raise typer.Exit(1)
         candidates = [
             (runner.service_url(s), s.port)
@@ -490,7 +494,7 @@ def add_cmd(
     try:
         registered = registry.add(path)
     except registry.RegistryError as exc:
-        err.print(str(exc))
+        err.print(str(exc), markup=False)
         raise typer.Exit(1)
     console.print(f"Registered: [bold]{registered}[/]")
 
@@ -543,7 +547,12 @@ def remove_cmd(
         pid = registry.project_id(resolved)
         path = resolved
 
-    if registry.remove(pid):
+    try:
+        removed = registry.remove(pid)
+    except registry.RegistryError as exc:
+        err.print(str(exc), markup=False)
+        raise typer.Exit(1)
+    if removed:
         console.print(f"Removed: [bold]{path}[/]")
     else:
         err.print(f"Project '{target}' is not registered.")
@@ -559,7 +568,7 @@ def init_cmd(
     try:
         target = detect.freeze(root)
     except config.ConfigError as exc:
-        err.print(str(exc))
+        err.print(str(exc), markup=False)
         raise typer.Exit(1)
 
     console.print(f"Wrote: [bold]{target}[/]")
@@ -593,7 +602,7 @@ def import_cmd(
         imported = registry.import_data(data)
         console.print(f"Imported [bold]{len(imported)}[/] projects from [bold]{src}[/]")
     except Exception as exc:
-        err.print(f"Error importing from '{src}': {exc}")
+        err.print(f"Error importing from '{src}': {escape(str(exc))}")
         raise typer.Exit(1)
 
 
@@ -646,7 +655,7 @@ def serve_cmd(
             access_log=verbose,
         )
     except OSError as exc:
-        err.print(f"Could not start server on 127.0.0.1:{port}: {exc}")
+        err.print(f"Could not start server on 127.0.0.1:{port}: {escape(str(exc))}")
         err.print(f"Port {port} is occupied. Use 'stackhelx free {port}' or '--port <other>'.")
         raise typer.Exit(1)
 
@@ -682,7 +691,7 @@ def run_cmd(
     try:
         stack = detect.stack_for(Path.cwd())
     except config.ConfigError as exc:
-        err.print(f"{exc}")
+        err.print(f"{escape(str(exc))}")
         raise typer.Exit(1)
 
     if not script:
@@ -693,14 +702,14 @@ def run_cmd(
         table.add_column("SCRIPT", style="bold cyan")
         table.add_column("COMMANDS")
         for name, cmds in stack.scripts.items():
-            table.add_row(name, " && ".join(cmds))
+            table.add_row(name, escape(" && ".join(cmds)))
         console.print(table)
         raise typer.Exit(0)
 
     try:
         code = scripts.run_script(stack, script, extra_args=ctx.args, console=console)
     except config.ConfigError as exc:
-        err.print(f"{exc}")
+        err.print(f"{escape(str(exc))}")
         raise typer.Exit(1)
 
     if code != 0:
@@ -728,13 +737,13 @@ def share_cmd(
         try:
             port = ports.check_port(int(target))
         except ValueError as exc:
-            err.print(str(exc))
+            err.print(str(exc), markup=False)
             raise typer.Exit(1)
     else:
         try:
             stack = detect.stack_for(Path.cwd())
         except config.ConfigError as exc:
-            err.print(f"{exc}\nSpecify the port to share: stackhelx share 3000")
+            err.print(f"{escape(str(exc))}\nSpecify the port to share: stackhelx share 3000")
             raise typer.Exit(1)
 
         if target and target in stack.services:
@@ -758,7 +767,7 @@ def share_cmd(
     try:
         tun = tunnel.start_tunnel(port, provider=provider)
     except tunnel.TunnelError as exc:
-        err.print(f"[bold red]Error:[/] {exc}")
+        err.print(f"[bold red]Error:[/] {escape(str(exc))}")
         raise typer.Exit(1)
 
     console.print(f"[bold green]Tunnel active![/] Provider: [bold]{tun.provider}[/]")
@@ -888,7 +897,7 @@ def history_cmd(
         stack = detect.stack_for(path)
         pid = registry.project_id(stack.root)
     except config.ConfigError as exc:
-        err.print(f"[red]Error:[/] {exc}")
+        err.print(f"[red]Error:[/] {escape(str(exc))}")
         raise typer.Exit(1)
 
     runs = history.read(pid, limit=limit)
@@ -911,7 +920,7 @@ def history_cmd(
         color = "green" if res == "running" else "red" if res == "error" else "yellow"
         res_format = f"[{color}]{res}[/]"
         if res == "error" and "error" in r:
-            res_format += f"\n[dim]{r['error']}[/]"
+            res_format += f"\n[dim]{escape(r['error'])}[/]"
 
         table.add_row(fecha, perfil, dur, res_format)
 
@@ -928,7 +937,7 @@ def test_stack_cmd(
         stack = detect.stack_for(path)
         services = stack.resolve()
     except config.ConfigError as exc:
-        err.print(f"[bold red]Invalid configuration:[/] {exc}")
+        err.print(f"[bold red]Invalid configuration:[/] {escape(str(exc))}")
         raise typer.Exit(1)
 
     console.print(f"Validating stack [bold]{stack.name}[/] at [dim]{stack.root}[/]...")
@@ -936,7 +945,7 @@ def test_stack_cmd(
     for s in services:
         deps = f" (waits for: {', '.join(s.needs)})" if s.needs else ""
         port_info = f" -> port {s.port}" if s.port else f" ({s.ready})"
-        console.print(f"  - [cyan]{s.name}[/]: [dim]{s.command}[/]{port_info}{deps}")
+        console.print(f"  - [cyan]{s.name}[/]: [dim]{escape(s.command)}[/]{port_info}{deps}")
 
     declared_ports = stack.ports()
     if declared_ports:
@@ -958,31 +967,26 @@ def logs_cmd(
 ) -> None:
     """Show or follow logs for a project running in StackHelx."""
     import time
-    import urllib.request
 
     path = (Path.cwd() / (target or "")).resolve()
     try:
         stack = detect.stack_for(path)
         pid = registry.project_id(stack.root)
     except config.ConfigError as exc:
-        err.print(f"[red]Error:[/] {exc}")
+        err.print(f"[red]Error:[/] {escape(str(exc))}")
         raise typer.Exit(1)
 
-    token = registry.token()
     base_url = f"http://127.0.0.1:{server_port}"
 
     seq = 0
     retries = 0
     while True:
-        req = urllib.request.Request(
-            f"{base_url}/api/projects/{pid}/logs?since={seq}",
-            headers={"Authorization": f"Bearer {token}"},
-        )
         try:
-            with urllib.request.urlopen(req, timeout=3) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            data = client.request(
+                "GET", f"/api/projects/{pid}/logs?since={seq}", port=server_port, timeout=3
+            )
             retries = 0
-        except Exception:
+        except client.ServerError:
             if follow and retries < 3:
                 retries += 1
                 time.sleep(1.0)
@@ -997,7 +1001,7 @@ def logs_cmd(
             text = item.get("text", "")
             seq = max(seq, item.get("seq", seq))
             if not service or service in text:
-                console.print(text)
+                console.print(text, markup=False)
 
         if not follow:
             if not lines and seq == 0:
@@ -1014,26 +1018,18 @@ def stats_cmd(
     server_port: int = typer.Option(7666, "--port", "-p", help="StackHelx server port."),
 ) -> None:
     """Display live CPU and memory usage for running services."""
-    import urllib.request
-
     path = (Path.cwd() / (target or "")).resolve()
     try:
         stack = detect.stack_for(path)
         pid = registry.project_id(stack.root)
     except config.ConfigError as exc:
-        err.print(f"[red]Error:[/] {exc}")
+        err.print(f"[red]Error:[/] {escape(str(exc))}")
         raise typer.Exit(1)
 
-    token = registry.token()
     base_url = f"http://127.0.0.1:{server_port}"
-    req = urllib.request.Request(
-        f"{base_url}/api/projects/{pid}/metrics",
-        headers={"Authorization": f"Bearer {token}"},
-    )
     try:
-        with urllib.request.urlopen(req, timeout=3) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except Exception:
+        data = client.request("GET", f"/api/projects/{pid}/metrics", port=server_port, timeout=3)
+    except client.ServerError:
         err.print(
             f"[yellow]Could not connect to StackHelx at {base_url}. Make sure `stackhelx serve` is running.[/]"
         )
@@ -1063,18 +1059,9 @@ def mcp_status_cmd(
     server_port: int = typer.Option(7666, "--port", "-p", help="StackHelx server port."),
 ) -> None:
     """Display MCP tool call telemetry and rate-limit status for AI agents."""
-    import urllib.request
-
-    token = registry.token()
-    base_url = f"http://127.0.0.1:{server_port}"
-    req = urllib.request.Request(
-        f"{base_url}/api/mcp/activity",
-        headers={"Authorization": f"Bearer {token}"},
-    )
     try:
-        with urllib.request.urlopen(req, timeout=2) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except Exception:
+        data = client.request("GET", "/api/mcp/activity", port=server_port, timeout=2)
+    except client.ServerError:
         data = mcp.get_telemetry()
 
     total = data.get("total_calls", 0)

@@ -4,6 +4,37 @@ Formato de [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
 Versionado semántico: la superficie pública son los comandos del CLI, el
 esquema de `stack.yaml` y las rutas de la API local.
 
+## [1.7.1] - 2026-12-25
+
+Actualiza si usas la 1.7.0: el token de la API quedaba al alcance de otros servidores locales.
+
+### Seguridad
+
+- **El token ya no viaja en una cookie (`server.py`):** las cookies no se separan por puerto, así que la recibía cualquier servidor de desarrollo abierto en `127.0.0.1`, y con el token se ejecutan comandos. La API deja de aceptarla y la que quedó de una versión anterior se borra al abrir la interfaz. Para cambiar el token, borra el archivo `token` de la carpeta de StackHelx y reinicia `serve`.
+- **`logs`, `stats` y `mcp-status` mandaban el token a `HTTP_PROXY` (`cli.py`).**
+- **Abrir en el editor una carpeta como `R&D` ejecutaba `D` en Windows (`server.py`).**
+- Los pedidos sin token ya no gastan la cuota de los válidos.
+
+### Corregido
+
+- **Una línea de log como `GET [/api/users]` dejaba el stack corriendo sin forma de apagarlo (`runner.py`):** se leía como formato. `[vite]` desaparecía de los logs por lo mismo.
+- **Apagar podía cerrar un programa ajeno (`server.py`):** tras un cierre brusco de `serve`, bajaba a quien tuviera el puerto. Ahora anota la identidad de cada proceso y solo cierra los suyos, también los que no tienen puerto.
+- **Reiniciar un servicio podía duplicarlo, o dejar a los demás sin Apagar si fallaba (`runner.py`).**
+- **Apagar o quitar un proyecto durante un cambio de perfil no impedía que arrancara el perfil nuevo.**
+- **La lista de proyectos se perdía (`registry.py`):** con `projects.json` ilegible, el alta siguiente lo reemplazaba; con dos altas a la vez, ganaba la última.
+- **El error de arranque no traía la causa:** decía "terminó con código 1" y el motivo quedaba solo en los logs.
+- **El refresco de la interfaz borraba el foco y la selección cada 2,5 s**, y con el servidor caído las tarjetas seguían en verde sin aviso.
+- El filtro de proyectos con error no mostraba los que tienen la configuración rota: salían entre los detenidos.
+- Tres variables de estilo no existían: los puntos del grafo salían en negro y varias esquinas sin redondear.
+- `up` lee `env.global` de `STACKHELX_HOME`, igual que `run`. `doctor` y la detección leen el `.env` igual que `up` (`export`, comentarios al final).
+- `switch` acepta el `name:` del `stack.yaml`. `stackhelx_history` funciona desde una subcarpeta. `stackhelx_free_port` se niega a cerrar un `stackhelx serve`.
+
+### Cambiado
+
+- La interfaz lista 20 proyectos por página en vez de 4, y primero los que fallaron y los que corren.
+- `POST /api/projects/{pid}/down` sobre un proyecto que StackHelx no arrancó solo corre los comandos `stop:`; ya no cierra lo que ocupe sus puertos.
+- Al actualizar desde la 1.7.0, un stack que sobrevivió a un cierre brusco de `serve` no se reconoce esa primera vez: ciérralo a mano.
+
 ## [1.7.0] - 2026-12-22
 
 Un agente puede arrancar el stack, leer por qué falló y apagarlo, sobre el mismo `serve` que ves en la interfaz.
@@ -655,4 +686,3 @@ Primera versión publicada. Lo que sigue es el alcance completo, no un diff.
 [1.1.0]: https://github.com/TicoraX/StackHelx/releases/tag/v1.1.0
 [1.0.1]: https://github.com/TicoraX/StackHelx/releases/tag/v1.0.1
 [1.0.0]: https://github.com/TicoraX/StackHelx/releases/tag/v1.0.0
-

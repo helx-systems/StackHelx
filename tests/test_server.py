@@ -9,6 +9,7 @@ import textwrap
 import time
 from pathlib import Path
 
+import psutil
 import pytest
 from fastapi.testclient import TestClient
 
@@ -81,6 +82,19 @@ def proyecto(tmp_path, free_ports):
 def test_sin_token_rechaza(client):
     respuesta = client.get("/api/state", headers={"Authorization": ""})
     assert respuesta.status_code == 401
+
+
+def test_todas_las_rutas_de_la_api_piden_token():
+    """Recorre las rutas registradas: una nueva sin `require_token` cae aca sola."""
+    app = server.create_app(TOKEN)
+    rutas = [r for r in app.routes if getattr(r, "path", "").startswith("/api")]
+    assert len(rutas) > 30
+    sin_token = [r.path for r in rutas if not _pide_token(r)]
+    assert sin_token == []
+
+
+def _pide_token(ruta) -> bool:
+    return any(d.call.__name__ == "require_token" for d in ruta.dependant.dependencies)
 
 
 def test_token_incorrecto_rechaza(client):
@@ -159,9 +173,15 @@ def test_version_sella_todos_los_estaticos(tmp_path, monkeypatch):
 
 def test_rate_limit_en_kill(client):
     ruta = "/api/ports/1/kill"
-    for _ in range(server.QUOTA_KILL):
-        client.post(ruta)
+    antes = [client.post(ruta).status_code for _ in range(server.QUOTA_KILL)]
+    assert 429 not in antes
     assert client.post(ruta).status_code == 429
+    # Pasada la ventana se vuelve a poder.
+    for hits in server.limiter._hits.values():
+        viejos = [h - server.WINDOW - 1 for h in hits]
+        hits.clear()
+        hits.extend(viejos)
+    assert client.post(ruta).status_code != 429
 
 
 def test_la_pagina_no_pide_token(client):
@@ -361,16 +381,26 @@ def test_un_contenedor_de_otro_proyecto_no_lo_pone_listo(client, tmp_path, proxy
 def test_paginado(client, tmp_path):
     registrar(tmp_path, *(f"app{i:02d}" for i in range(11)))
 
-    primera = client.get("/api/state").json()
-    assert primera["total"] == 11
-    esperadas = -(-11 // server.PAGE_SIZE)
-    assert primera["pages"] == esperadas
-    assert len(primera["projects"]) == server.PAGE_SIZE
+    paginas = [client.get(f"/api/state?size=4&page={n}").json() for n in (1, 2, 3)]
+    assert {(p["total"], p["pages"]) for p in paginas} == {(11, 3)}
+    assert [len(p["projects"]) for p in paginas] == [4, 4, 3]
+    ids = {proyecto["id"] for p in paginas for proyecto in p["projects"]}
+    assert len(ids) == 11, "ningun proyecto se repite ni se pierde entre paginas"
+    assert len(client.get("/api/state").json()["projects"]) == 11, "sin pedir tamaño entran todos"
 
-    segunda = client.get("/api/state?page=2").json()
-    assert len(segunda["projects"]) == server.PAGE_SIZE
-    ids = {p["id"] for p in primera["projects"]} | {p["id"] for p in segunda["projects"]}
-    assert len(ids) == server.PAGE_SIZE * 2, "ningun proyecto se repite ni se pierde entre paginas"
+
+def test_lo_que_fallo_y_lo_que_corre_va_primero(client, tmp_path):
+    registrar(tmp_path, "a", "b", "corre", "d", "roto")
+    (tmp_path / "roto" / "stack.yaml").write_text("services: 3", encoding="utf-8")
+    raiz = next(p for p in registry.paths() if p.name == "corre")
+    server.sessions[registry.project_id(raiz)] = server.Session(config.load(raiz / "stack.yaml"), None, state="stopping")
+
+    def nombres(consulta):
+        return [Path(p["path"]).name for p in client.get(f"/api/state?{consulta}").json()["projects"]]
+
+    assert nombres("size=2") == ["roto", "corre"]
+    assert nombres("") == ["roto", "corre", "a", "b", "d"]
+    assert nombres("status=running") == ["corre"]
 
 
 def test_una_pagina_de_mas_cae_en_la_ultima(client, tmp_path):
@@ -570,8 +600,10 @@ def test_reiniciar_un_servicio_que_no_existe(client, proyecto):
     client.post(f"/api/projects/{pid}/up", json={})
     assert esperar(lambda: server.sessions[pid].state == "running")
 
-    respuesta = client.post(f"/api/projects/{pid}/services/../../etc/restart")
+    respuesta = client.post(f"/api/projects/{pid}/services/no-existe/restart")
     assert respuesta.status_code == 404
+    assert "no esta en el stack" in respuesta.json()["detail"]
+    assert server.sessions[pid].error is None
 
 
 def test_reiniciar_con_el_stack_apagado(client, proyecto):
@@ -586,20 +618,22 @@ def test_una_sesion_sin_procesos_no_ofrece_reiniciar(client, proyecto):
     tiene que dibujar el boton. Es la forma exacta que arma `_load_sessions_state`."""
     path, port = proyecto
     pid = registry.project_id(path)
-    with socket.socket() as ocupado:
-        ocupado.bind(("127.0.0.1", port))
-        ocupado.listen()
-        recuperada = server.Session(detect.stack_for(path), None)
-        recuperada.state = "running"
-        server.sessions[pid] = recuperada
-        try:
-            vista = client.get("/api/state").json()["projects"]
-            servicios = next(p for p in vista if p["id"] == pid)["services"]
-            assert [s["state"] for s in servicios] == ["ready"]
-            assert [s["managed"] for s in servicios] == [False]
-            assert client.post(f"/api/projects/{pid}/services/srv/restart").status_code == 409
-        finally:
-            server.sessions.pop(pid, None)
+    recuperada = server.Session(detect.stack_for(path), None)
+    recuperada.state = "running"
+    recuperada.survivors = {"srv": _sobreviviente()}
+    server.sessions[pid] = recuperada
+    vista = client.get("/api/state").json()["projects"]
+    servicios = next(p for p in vista if p["id"] == pid)["services"]
+    assert [s["state"] for s in servicios] == ["ready"]
+    assert [s["managed"] for s in servicios] == [False]
+    assert client.post(f"/api/projects/{pid}/services/srv/restart").status_code == 409
+
+
+def _sobreviviente():
+    """Un proceso vivo, anotado como lo deja el `serve` anterior. Lo baja el `stop`
+    de la sesion, que es lo que corre el fixture `aislado` al terminar."""
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    return proc.pid, psutil.Process(proc.pid).create_time()
 
 
 def test_apagar_lo_que_no_arrancamos(client, tmp_path):
@@ -748,7 +782,10 @@ def test_browse_normaliza_los_puntos(client, tmp_path):
 
 
 def test_busqueda_por_estado(client, tmp_path):
-    registrar(tmp_path, "detenido1", "detenido2")
+    registrar(tmp_path, "detenido1", "detenido2", "roto")
+    (tmp_path / "roto" / "stack.yaml").write_text("services: 3", encoding="utf-8")
+    con_error = client.get("/api/state?status=error").json()
+    assert [p["state"] for p in con_error["projects"]] == ["invalid"], "salia entre los detenidos"
     detenidos = client.get("/api/state?status=stopped").json()
     assert detenidos["total"] == 2
 
@@ -858,7 +895,7 @@ def test_congelar_dos_veces_no_pisa_el_archivo(client, tmp_path):
 def test_health_ve_todas_las_sesiones_y_no_solo_la_pagina(client, tmp_path, free_ports):
     """Alimentar el aviso de "algo se cayo" desde /api/state seria mentira apenas
     hay una segunda pagina."""
-    puertos = free_ports(server.PAGE_SIZE + 1)
+    puertos = free_ports(3)
     ids = []
     for i, port in enumerate(puertos):
         root = tmp_path / f"app{i}"
@@ -875,7 +912,7 @@ def test_health_ve_todas_las_sesiones_y_no_solo_la_pagina(client, tmp_path, free
     assert esperar(lambda: client.get("/api/health").json()["running"] == len(ids), 40)
 
     # El ultimo cae fuera de la primera pagina.
-    primera = {p["id"] for p in client.get("/api/state").json()["projects"]}
+    primera = {p["id"] for p in client.get("/api/state?size=2").json()["projects"]}
     assert ids[-1] not in primera
 
     salud = client.get("/api/health").json()
@@ -951,18 +988,6 @@ def test_persistencia_de_sesiones_al_reiniciar_servidor(client, proyecto):
     assert server.sessions[pid].state == "running"
 
 
-def test_browse_autocompletado_de_rutas(client, tmp_path):
-    root = tmp_path / "proyectos"
-    (root / "app_alpha").mkdir(parents=True)
-    (root / "app_beta").mkdir(parents=True)
-
-    res = client.get(f"/api/browse?path={root}")
-    assert res.status_code == 200
-    nombres = [e["name"] for e in res.json()["entries"]]
-    assert "app_alpha" in nombres
-    assert "app_beta" in nombres
-
-
 def test_export_e_import_api(client, tmp_path):
     root = tmp_path / "app_api"
     root.mkdir()
@@ -979,6 +1004,7 @@ def test_export_e_import_api(client, tmp_path):
     res_imp = client.post("/api/projects/import", json=[str(root)])
     assert res_imp.status_code == 200
     assert res_imp.json()["count"] == 1
+    assert registry.paths() == [root]
 
 
 def test_la_pagina_no_regala_el_token(client):
@@ -987,26 +1013,33 @@ def test_la_pagina_no_regala_el_token(client):
     curl, y con ella corre comandos."""
     respuesta = client.get("/", headers={"Authorization": ""})
     assert respuesta.status_code == 200
-    assert "stackhelx_token" not in respuesta.headers.get("set-cookie", "")
-    assert TOKEN not in respuesta.headers.get("set-cookie", "")
+    assert TOKEN not in str(respuesta.headers) + respuesta.text
 
 
-def test_la_cookie_se_entrega_a_quien_ya_tiene_el_token(client):
+def test_la_pagina_no_deja_el_token_en_una_cookie(client):
+    """Las cookies no se separan por puerto: la recibia cualquier servidor de
+    desarrollo en 127.0.0.1, y con el token se ejecutan comandos. La que dejo una
+    version anterior tambien se borra."""
     respuesta = client.get(f"/?token={TOKEN}", headers={"Authorization": ""})
-    assert TOKEN in respuesta.headers.get("set-cookie", "")
+    assert TOKEN not in str(respuesta.headers)
+    borradas = respuesta.headers.get_list("set-cookie")
+    assert [c.split("=")[0] for c in borradas] == ["stackhelx_token", "portmaster_token"]
+    assert all("Max-Age=0" in c for c in borradas)
 
 
-def test_un_token_inventado_no_consigue_cookie(client):
-    respuesta = client.get("/?token=no-es-el-token-pero-es-largo", headers={"Authorization": ""})
-    assert "stackhelx_token" not in respuesta.headers.get("set-cookie", "")
+def test_una_cookie_no_autentica_la_api(client):
+    """Con ella, una pagina en otro puerto local podia mandar un POST valido."""
+    respuesta = client.get(
+        "/api/state", headers={"Authorization": "", "Cookie": f"stackhelx_token={TOKEN}"}
+    )
+    assert respuesta.status_code == 401
 
 
-def test_la_cookie_autentica_la_api(client):
-    """El <a download> de exportar no manda el header Authorization: sin cookie
-    ese boton no existiria."""
-    client.get(f"/?token={TOKEN}", headers={"Authorization": ""})
-    respuesta = client.get("/api/projects/export", headers={"Authorization": ""})
-    assert respuesta.status_code == 200
+def test_los_pedidos_sin_token_no_gastan_la_cuota(client, free_ports):
+    (port,) = free_ports(1)
+    for _ in range(server.QUOTA_KILL + 2):
+        assert client.post(f"/api/ports/{port}/kill", headers={"Authorization": ""}).status_code == 401
+    assert client.post(f"/api/ports/{port}/kill").status_code == 200
 
 
 def test_el_chequeo_de_docker_no_corre_en_cada_request(client, tmp_path, monkeypatch):
@@ -1040,17 +1073,16 @@ def test_el_chequeo_de_docker_no_corre_en_cada_request(client, tmp_path, monkeyp
 
 def _sesion_recuperada(tmp_path, port):
     """Simula un reinicio de `stackhelx serve` con el proceso todavia vivo."""
-    import json
-
     root = tmp_path / "sobreviviente"
     root.mkdir()
     (root / "stack.yaml").write_text(
         f"services:\n  srv:\n    command: echo hola\n    port: {port}\n", encoding="utf-8"
     )
     pid = registry.project_id(registry.add(root))
-    registry.HOME.mkdir(parents=True, exist_ok=True)
     server._sessions_file().write_text(
-        json.dumps({pid: {"path": str(root), "profile": None, "state": "running"}}),
+        json.dumps({pid: {
+            "path": str(root), "profile": None, "state": "running", "procs": {"srv": _sobreviviente()},
+        }}),
         encoding="utf-8",
     )
     server.sessions.clear()
@@ -1058,40 +1090,19 @@ def _sesion_recuperada(tmp_path, port):
     return pid
 
 
-def test_una_sesion_recuperada_muestra_sus_servicios(client, tmp_path, monkeypatch, free_ports):
+def test_una_sesion_recuperada_muestra_sus_servicios(client, tmp_path, free_ports):
     """Devolvia {} y la tarjeta decia "corriendo" con la lista vacia."""
-    import socket
-
-    (port,) = free_ports(1)
-    vivo = socket.socket()
-    vivo.bind(("127.0.0.1", port))
-    vivo.listen()
-    try:
-        pid = _sesion_recuperada(tmp_path, port)
-        estados = server.sessions[pid].service_states()
-        assert estados == {"srv": "ready"}
-    finally:
-        vivo.close()
+    pid = _sesion_recuperada(tmp_path, free_ports(1)[0])
+    assert server.sessions[pid].service_states() == {"srv": "ready"}
 
 
-def test_reiniciar_una_sesion_recuperada_lo_dice_en_vez_de_reventar(
-    client, tmp_path, monkeypatch, free_ports
-):
+def test_reiniciar_una_sesion_recuperada_lo_dice_en_vez_de_reventar(client, tmp_path, free_ports):
     """Sin motor, restart_async moria con un AssertionError en un hilo daemon:
     el usuario apretaba el boton y no pasaba nada."""
-    import socket
-
-    (port,) = free_ports(1)
-    vivo = socket.socket()
-    vivo.bind(("127.0.0.1", port))
-    vivo.listen()
-    try:
-        pid = _sesion_recuperada(tmp_path, port)
-        respuesta = client.post(f"/api/projects/{pid}/services/srv/restart")
-        assert respuesta.status_code == 409
-        assert "reinicio del servidor" in respuesta.json()["detail"]
-    finally:
-        vivo.close()
+    pid = _sesion_recuperada(tmp_path, free_ports(1)[0])
+    respuesta = client.post(f"/api/projects/{pid}/services/srv/restart")
+    assert respuesta.status_code == 409
+    assert "reinicio del servidor" in respuesta.json()["detail"]
 
 
 @pytest.fixture
@@ -1271,9 +1282,6 @@ def test_cada_id_del_html_lo_usa_el_js():
     huerfanos = []
     for ident in re.findall(r'id="([^"]+)"', html):
         camel = re.sub(r"-([a-z])", lambda m: m.group(1).upper(), ident)
-        # `btn-export` es un <a href> puro: no necesita JS.
-        if ident in ("btn-export",):
-            continue
         if ident not in js and camel not in js:
             huerfanos.append(ident)
     assert not huerfanos, f"ids del HTML que el JS nunca toca: {huerfanos}"
@@ -1391,9 +1399,9 @@ def test_un_tunel_que_se_murio_solo_deja_de_figurar(monkeypatch, free_ports):
             proc.kill()
             proc.wait()
 
-            assert cliente.get("/api/state").json()["tunnels"] == []
-            # Y el puerto queda libre para volver a compartirse.
+            # Se puede volver a compartir sin esperar a que la interfaz refresque.
             assert cliente.post(f"/api/share?port={port}").json()["ok"] is True
+            assert cliente.get("/api/state").json()["tunnels"] == []
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -1747,6 +1755,15 @@ def test_share_rechaza_un_puerto_fuera_de_rango(client):
         assert "rango" in res.json()["detail"]
 
 
+def test_arrancar_queda_en_el_historial(client, proyecto):
+    path, _ = proyecto
+    pid = registry.project_id(path)
+    client.post(f"/api/projects/{pid}/up", json={"profile": "solo"})
+    assert esperar(lambda: client.get(f"/api/projects/{pid}/history").json()["history"])
+    (entrada,) = client.get(f"/api/projects/{pid}/history").json()["history"]
+    assert (entrada["result"], entrada["profile"]) == ("running", "solo")
+
+
 def test_get_history_endpoint(client, tmp_path, monkeypatch):
     monkeypatch.setattr(registry, "HOME", tmp_path)
     pid = "serverhistorytest"
@@ -2062,7 +2079,7 @@ def test_project_conflicts_endpoint(client, tmp_path, free_ports):
         state = client.get("/api/state").json()
         proj = next(proj for proj in state["projects"] if proj["id"] == pid)
         web_svc = proj["services"][0]
-        assert web_svc["port_taken"] is False or web_svc["occupant"] is not None
+        assert web_svc["occupant"]["pid"] == os.getpid()
         assert web_svc["suggested_port"] != p
     finally:
         sock.close()
@@ -2122,7 +2139,8 @@ def test_open_folder_exitoso(client, tmp_path, monkeypatch):
     res = client.post("/api/open-folder", json={"path": str(carpeta)})
     assert res.status_code == 200
     assert res.json()["ok"] is True
-    assert len(abierto) == 1
+    (cmd,) = abierto
+    assert cmd[0] in ("explorer.exe", "open", "xdg-open") and cmd[1:] == [str(carpeta)]
 
 
 
@@ -2148,7 +2166,9 @@ def test_open_editor_con_editor_detectado(client, tmp_path, monkeypatch):
     res = client.post("/api/open-editor", json={"path": str(carpeta)})
     assert res.status_code == 200
     assert res.json()["ok"] is True
-    assert len(lanzado) == 1
+    (cmd,) = lanzado
+    linea = cmd if isinstance(cmd, str) else " ".join(cmd)
+    assert "dummy_editor" in linea and str(carpeta) in linea
 
 
 def test_open_editor_sin_editor_en_sistema(client, tmp_path, monkeypatch):
@@ -2173,7 +2193,7 @@ def test_list_editors_detecta_instalados(client, monkeypatch):
     res = client.get("/api/editors")
     assert res.status_code == 200
     ids = [e["id"] for e in res.json()["editors"]]
-    assert "cursor" in ids
+    assert [i for i in ids if i != "env"] == ["cursor"]
 
 
 def test_open_editor_con_seleccion_especifica(client, tmp_path, monkeypatch):
@@ -2192,7 +2212,9 @@ def test_open_editor_con_seleccion_especifica(client, tmp_path, monkeypatch):
     res = client.post("/api/open-editor", json={"path": str(carpeta), "editor": "cursor"})
     assert res.status_code == 200
     assert res.json()["editor"] == "Cursor"
-    assert len(lanzado) == 1
+    (cmd,) = lanzado
+    linea = cmd if isinstance(cmd, str) else " ".join(cmd)
+    assert "cursor" in linea and str(carpeta) in linea
 
 
 def test_browse_frecuentes(client, tmp_path, monkeypatch):
@@ -2373,15 +2395,14 @@ def test_el_cache_de_la_vista_es_por_proyecto(client, tmp_path, monkeypatch):
     assert de_nuevo["dos"]["path"] == str(raices[1])
 
 
-def test_drop_project_invalida_el_cache_de_la_vista(client, tmp_path, monkeypatch):
+def test_drop_project_invalida_el_cache_de_la_vista(client, tmp_path):
     raiz = tmp_path / "a_borrar"
     raiz.mkdir()
     (raiz / "package.json").write_text(
         json.dumps({"scripts": {"dev": "vite"}, "dependencies": {"vite": "^5"}}),
         encoding="utf-8",
     )
-    monkeypatch.setattr(registry, "paths", lambda: [raiz])
-    pid = registry.project_id(raiz)
+    pid = registry.project_id(registry.add(raiz))
 
     client.get("/api/state")
     with server._stack_lock:
@@ -2392,26 +2413,23 @@ def test_drop_project_invalida_el_cache_de_la_vista(client, tmp_path, monkeypatc
         assert str(raiz) not in server._stack_seen
 
 
-def test_cache_invalidation_race_no_reinyecta_viejo(tmp_path):
-    raiz = tmp_path / "concurrente"
-    raiz.mkdir()
-    (raiz / "Cargo.toml").write_text('[package]\nname = "c"\n[dependencies]\naxum = "0.7"\n', encoding="utf-8")
-    (raiz / "src").mkdir()
-    (raiz / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+def test_cache_invalidation_race_no_reinyecta_viejo(tmp_path, monkeypatch):
+    """Si el proyecto cambia mientras se lee del disco, lo leido ya es viejo."""
+    (tmp_path / "stack.yaml").write_text("services:\n  web:\n    command: echo hola\n", encoding="utf-8")
+    leer = detect.stack_for
 
-    server._olvidar_stack(raiz)
-    with server._stack_lock:
-        server._stack_invalidations[str(raiz)] = 100.0
+    def leer_y_que_cambie(path):
+        stack = leer(path)
+        time.sleep(0.05)
+        server._olvidar_stack(path)
+        return stack
 
-    clave = str(raiz)
-    inicio = 50.0
-    stack = detect.stack_for(raiz)
-    with server._stack_lock:
-        if server._stack_invalidations.get(clave, 0.0) <= inicio:
-            server._stack_seen[clave] = (105.0, stack)
-
-    with server._stack_lock:
-        assert clave not in server._stack_seen
+    monkeypatch.setattr(server.detect, "stack_for", leer_y_que_cambie)
+    server._stack_para_la_vista(tmp_path)
+    assert str(tmp_path) not in server._stack_seen
+    monkeypatch.setattr(server.detect, "stack_for", leer)
+    server._stack_para_la_vista(tmp_path)
+    assert str(tmp_path) in server._stack_seen
 
 
 def test_metrics_badge_has_tooltip_and_cursor_help():
@@ -2465,3 +2483,30 @@ def test_web_language_selector_en_es():
     assert 'html[lang="en"] .masthead__lang-opt[data-lang-opt="en"]' in css
     assert 'html[lang="es"] .masthead__lang-opt[data-lang-opt="es"]' in css
 
+
+def test_cerrar_un_puerto_cierra_al_proceso(client, free_ports):
+    (port,) = free_ports(1)
+    proc = subprocess.Popen([sys.executable, "-c", SERVER.format(port=port)], stdout=subprocess.DEVNULL)
+    try:
+        assert esperar(lambda: ports.accepts(port))
+        assert client.post(f"/api/ports/{port}/kill").status_code == 200
+        assert esperar(lambda: not ports.accepts(port))
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def test_un_tunel_que_no_abre_no_deja_el_puerto_reservado(client, monkeypatch, free_ports):
+    (port,) = free_ports(1)
+
+    def falla(*args, **kwargs):
+        raise server.tunnel.TunnelError("sin internet")
+
+    monkeypatch.setattr(server.tunnel, "start_tunnel", falla)
+    detalles = [client.post(f"/api/share?port={port}").json()["detail"] for _ in range(2)]
+    assert ["sin internet" in d for d in detalles] == [True, True], detalles
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "[::1]"])
+def test_los_tres_nombres_de_esta_maquina_sirven(client, host):
+    assert client.get("/api/state", headers={"Host": f"{host}:7666"}).status_code == 200

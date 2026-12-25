@@ -6,6 +6,7 @@ DOM justamente para poder afirmarlo aca. Sin node se salta, no se finge.
 """
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -55,3 +56,12 @@ def test_la_confirmacion_de_matar_nombra_proceso_y_puerto():
     es = node_eval("L.killConfirmText({name:'node.exe', pid:null, port:4391}, 'es')")
     assert "Orca.exe" in en and "20352" in en and "6768" in en
     assert "node.exe" in es and "4391" in es and "pid" not in es
+
+
+def test_las_variables_de_css_que_se_usan_existen():
+    """Una variable sin definir no da error: el color cae al heredado y nadie lo nota."""
+    web = Path(__file__).parent.parent / "stackhelx" / "web"
+    fuente = "".join((web / f).read_text(encoding="utf-8") for f in ("app.css", "tokens.css", "app.js"))
+    usadas = set(re.findall(r"var\((--[\w-]+)\)", fuente))
+    definidas = set(re.findall(r"^\s*(--[\w-]+):", fuente, flags=re.M))
+    assert usadas and usadas - definidas == set()

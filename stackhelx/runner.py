@@ -20,12 +20,13 @@ import urllib.error
 import urllib.request
 from collections import deque
 from dataclasses import dataclass, field
-from pathlib import Path
+from typing import Callable
 
 import psutil
 from rich.console import Console
+from rich.text import Text
 
-from . import config, detect, ports
+from . import config, detect, ports, registry
 from .config import Service, Stack
 
 # Variables con las que `am-i-vibing` reconoce a un agente por si solas. Astro 7
@@ -58,7 +59,7 @@ AGENT_ENV_VARS = (
 def build_env(service: Service, extra_env: dict[str, str] | None = None) -> dict[str, str]:
     """Construye el entorno de ejecucion con precedencia clara:
     1. os.environ, sin las AGENT_ENV_VARS
-    2. ~/.stackhelx/env.global (o legacy ~/.portmaster/env.global si existe)
+    2. env.global del home de StackHelx (ver registry.global_env)
     3. service.env_file (en orden)
     4. service.env (declarado explicito)
     5. extra_env (e.g. desde --env-file en CLI)
@@ -67,11 +68,7 @@ def build_env(service: Service, extra_env: dict[str, str] | None = None) -> dict
     # Solo del entorno heredado: si env.global o el servicio la declaran, vale.
     for name in AGENT_ENV_VARS:
         env.pop(name, None)
-    global_env = Path.home() / ".stackhelx" / "env.global"
-    if not global_env.is_file():
-        global_env = Path.home() / ".portmaster" / "env.global"
-    if global_env.is_file():
-        env.update(config.parse_env_file(global_env))
+    env.update(registry.global_env())
     for env_path in service.env_file:
         if env_path.is_file():
             env.update(config.parse_env_file(env_path))
@@ -156,6 +153,8 @@ class Proc:
     tail: deque[str] = field(default_factory=lambda: deque(maxlen=5))
     # Ya lo reclamo alguien para apagarlo. Ver Runner._stop_one.
     claimed: bool = False
+    # El hilo que lee su salida.
+    pump: threading.Thread | None = None
 
     @property
     def known_port(self) -> int | None:
@@ -173,7 +172,10 @@ class Runner:
     _width: int = 8
     _cancel: threading.Event = field(default_factory=threading.Event)
     _down: bool = False
-    restarting: bool = False
+    # Servicios con un reinicio en curso.
+    restarting: set[str] = field(default_factory=set)
+    # Aviso de que cambio la lista de procesos. `server` anota ahi los pids.
+    on_change: Callable[[], None] | None = None
     _retries: dict[str, int] = field(default_factory=dict)
     # psutil.Process por pid. Vive entre llamadas porque cpu_percent mide
     # el delta contra la lectura anterior del mismo objeto.
@@ -252,7 +254,12 @@ class Runner:
             if self._down:
                 return False
             self.procs.append(proc)
-            return True
+        self._notify()
+        return True
+
+    def _notify(self) -> None:
+        if self.on_change is not None:
+            self.on_change()
 
     def cancel(self) -> None:
         """Aborta un arranque en curso desde otro hilo.
@@ -293,6 +300,10 @@ class Runner:
                             with self._procs_lock:
                                 if self._down or self._cancel.is_set():
                                     break
+                                # Lo bajo un reinicio, no se cayo: `p` es de la
+                                # copia de la lista y puede ya estar reemplazado.
+                                if p.service.name in self.restarting or not any(q is p for q in self.procs):
+                                    continue
                                 self._retries[p.service.name] = retries + 1
                             self._say(
                                 p,
@@ -324,8 +335,10 @@ class Runner:
             index = next((i for i, p in enumerate(self.procs) if p.service.name == name), None)
             if index is None:
                 raise StartupError(f"{name} no esta corriendo en este stack")
+            if name in self.restarting:
+                raise StartupError(f"{name} ya se esta reiniciando")
             old = self.procs[index]
-            self.restarting = True
+            self.restarting.add(name)
 
         try:
             self._stop_one(old)
@@ -345,7 +358,9 @@ class Runner:
                 self._stop_one(proc)
                 raise StartupError("apagado en curso, no se puede reiniciar")
         finally:
-            self.restarting = False
+            with self._procs_lock:
+                self.restarting.discard(name)
+        self._notify()
         self._wait_ready(proc)
 
     def resource_stats(self) -> dict[str, dict[str, float]]:
@@ -492,7 +507,8 @@ class Runner:
         taken = service.ready == "port" and ports.accepts(service.port)
         proc = Proc(service, self._spawn(service), color, port_taken=taken)
         self._say(proc, f"$ {service.command}")
-        threading.Thread(target=self._pump, args=(proc,), daemon=True).start()
+        proc.pump = threading.Thread(target=self._pump, args=(proc,), daemon=True)
+        proc.pump.start()
         return proc
 
     def _run_hook(self, service: Service, comando: str, etiqueta: str) -> subprocess.CompletedProcess:
@@ -606,6 +622,7 @@ class Runner:
                 self._say(proc, "listo" + detail)
                 return
             if not service.detached and proc.popen.poll() is not None:
+                self._drain_last(proc)
                 raise StartupError(
                     f"{service.name} termino con codigo {proc.popen.returncode} "
                     f"antes de estar listo{_why(proc)}"
@@ -626,8 +643,8 @@ class Runner:
             raise StartupError(
                 f"{proc.service.name} es detached pero no termino en {budget:.0f}s"
             ) from None
-        self._drain()
         if code != 0:
+            self._drain_last(proc)
             raise StartupError(f"{proc.service.name} fallo con codigo {code}{_why(proc)}")
 
     def _is_ready(self, proc: Proc) -> bool:
@@ -665,6 +682,16 @@ class Runner:
             self._write(proc, line)
             printed = True
 
+    def _drain_last(self, proc: Proc) -> None:
+        """Lo ultimo que escribio un proceso muerto, que es donde esta la causa.
+
+        El codigo de salida se ve antes de que el hilo termine de leer. Con tope:
+        un nieto vivo mantiene el pipe abierto y ese hilo no terminaria nunca.
+        """
+        assert proc.pump is not None
+        proc.pump.join(1.0)
+        self._drain()
+
     def _say(self, proc: Proc, message: str) -> None:
         self._say_raw(proc.service.name, proc.color, message)
 
@@ -672,11 +699,13 @@ class Runner:
         self._write_raw(proc.service.name, proc.color, text)
 
     def _say_raw(self, name: str, color: str, message: str) -> None:
-        self._write_raw(name, color, f"[dim]{message}[/]")
+        self._write_raw(name, color, message, "dim")
 
-    def _write_raw(self, name: str, color: str, text: str) -> None:
+    def _write_raw(self, name: str, color: str, text: str, style: str = "") -> None:
+        # Un Text y no markup: `GET [/api/users]` es una etiqueta de cierre para
+        # Rich y reventaba el hilo del stack, y `[vite]` desaparecia del log.
         padded = name.ljust(self._width)
-        self.console.print(f"[{color}]{padded}[/] [dim]|[/] {text}", highlight=False)
+        self.console.print(Text.assemble((padded, color), " ", ("|", "dim"), " ", (text, style)))
 
 
 def _levels(services: list[Service]) -> list[list[Service]]:
@@ -791,6 +820,9 @@ def _port_hint(proc: Proc) -> str:
     return ""
 
 
+_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
 def _why(proc: Proc) -> str:
     """Ultima linea con contenido de la salida del servicio.
 
@@ -799,7 +831,8 @@ def _why(proc: Proc) -> str:
     saltean: son ruido y tapan la linea que importa.
     """
     for line in reversed(proc.tail):
-        text = line.strip()
+        # `build_env` pone FORCE_COLOR: la linea llega con codigos de color.
+        text = _ANSI.sub("", line).strip()
         if text and "level=warning" not in text:
             cleaned = clean_error_message(text)
             if len(cleaned) > WHY_MAX:
@@ -893,6 +926,36 @@ def _terminate_tree(popen: subprocess.Popen, timeout: float = SHUTDOWN_TIMEOUT) 
         victims = parent.children(recursive=True) + [parent]
     except psutil.NoSuchProcess:
         return
+    _terminate_all(victims, timeout)
+
+
+def terminate_survivor(pid: int, create_time: float) -> bool:
+    """Cierra el arbol de un servicio que arranco otro `serve`. True si no quedo nada vivo.
+
+    No hay `Popen` del que colgarse: la identidad es el par pid y create_time, y
+    si no coincide el pid es de otro programa y no se toca.
+    """
+    parent = survivor(pid, create_time)
+    if parent is None:
+        return True
+    try:
+        victims = parent.children(recursive=True) + [parent]
+    except psutil.NoSuchProcess:
+        return True
+    _terminate_all(victims, SHUTDOWN_TIMEOUT)
+    return not psutil.wait_procs(victims, timeout=0)[1]
+
+
+def survivor(pid: int, create_time: float) -> psutil.Process | None:
+    """El proceso, solo si sigue siendo el mismo que se anoto."""
+    try:
+        proc = psutil.Process(pid)
+        return proc if proc.create_time() == create_time and proc.status() != psutil.STATUS_ZOMBIE else None
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return None
+
+
+def _terminate_all(victims: list[psutil.Process], timeout: float) -> None:
     for victim in victims:
         try:
             victim.terminate()

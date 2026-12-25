@@ -16,10 +16,12 @@ def test_history_append_and_read(tmp_path, monkeypatch):
 
 
 def test_history_invalid_pid(tmp_path, monkeypatch):
-    monkeypatch.setattr(registry, "HOME", tmp_path)
+    monkeypatch.setattr(registry, "HOME", tmp_path / "casa")
+    (tmp_path / "casa" / "history").mkdir(parents=True)
     # Intento de path traversal no debe explotar ni escribir fuera
     history.append("../../evil", {"data": "bad"})
     assert history.read("../../evil") == []
+    assert not [p for p in tmp_path.rglob("*") if p.is_file()]
 
 
 def test_history_concurrent_writes(tmp_path, monkeypatch):
@@ -64,6 +66,8 @@ def test_history_rotation(tmp_path, monkeypatch):
     entries = history.read(pid, limit=350)
     assert len(entries) <= history.RETAIN_ENTRIES
     assert entries[-1]["index"] == 299
+    # `read` ya recorta: lo que prueba la rotacion es el archivo.
+    assert len(file_path.read_text(encoding="utf-8").splitlines()) < 300
 
 
 def test_history_linea_larga_no_se_corta(tmp_path, monkeypatch):

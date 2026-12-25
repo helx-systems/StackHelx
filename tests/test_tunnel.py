@@ -1,3 +1,4 @@
+import io
 import os
 import subprocess
 import sys
@@ -102,7 +103,7 @@ def proveedor_falso(tmp_path, monkeypatch):
 
     def crear(nombre, lineas, vivo=True):
         impl = tmp_path / f"{nombre}_impl.py"
-        cuerpo = "import time\n" + "".join(f"print({linea!r}, flush=True)\n" for linea in lineas)
+        cuerpo = f"import sys, time\nopen({str(tmp_path / 'argumentos.txt')!r}, 'w').write(' '.join(sys.argv[1:]))\n" + "".join(f"print({linea!r}, flush=True)\n" for linea in lineas)
         impl.write_text(cuerpo + ("time.sleep(30)\n" if vivo else ""), encoding="utf-8")
         if os.name == "nt":
             shim = bin_dir / f"{nombre}.bat"
@@ -121,7 +122,7 @@ def proveedor_falso(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("nombre", sorted(MUESTRAS))
-def test_start_tunnel_saca_la_url_de_la_salida_del_cliente(proveedor_falso, nombre):
+def test_start_tunnel_saca_la_url_de_la_salida_del_cliente(proveedor_falso, nombre, tmp_path):
     lineas, esperada = MUESTRAS[nombre]
     proveedor_falso(nombre, lineas)
 
@@ -130,6 +131,7 @@ def test_start_tunnel_saca_la_url_de_la_salida_del_cliente(proveedor_falso, nomb
         assert tun.url == esperada
         assert tun.provider == nombre
         assert tun.port == 3000
+        assert "3000" in (tmp_path / "argumentos.txt").read_text()
         assert tun.proc.poll() is None, "el cliente tiene que seguir vivo"
     finally:
         tun.stop()
@@ -228,7 +230,7 @@ def test_tailscale_no_confunde_un_enlace_del_log_con_el_tunel():
     assert extract("una linea sin ninguna url") is None
 
 
-def test_el_mcp_cierra_sus_tuneles_al_terminar_la_sesion(tmp_path, proveedor_falso):
+def test_el_mcp_cierra_sus_tuneles_al_terminar_la_sesion(tmp_path, proveedor_falso, monkeypatch):
     """`stackhelx_share` abria el tunel y nadie lo cerraba nunca.
 
     Es el mismo agujero que `server._ciclo_de_vida` ya documenta para la
@@ -260,7 +262,10 @@ def test_el_mcp_cierra_sus_tuneles_al_terminar_la_sesion(tmp_path, proveedor_fal
     descendientes = psutil.Process(mcp._tuneles[0].proc.pid).children(recursive=True)
     assert descendientes, "el shim tiene que dejar un nieto, que es el caso a probar"
 
-    mcp.cerrar_tuneles()
+    # La sesion termina cuando el cliente cierra stdin.
+    monkeypatch.setattr(mcp, "_reservar_stdout", io.StringIO)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    mcp.serve_stdio()
 
     assert mcp._tuneles == []
     _, vivos = psutil.wait_procs(descendientes, timeout=10)
@@ -299,7 +304,8 @@ def test_no_se_publica_un_stackhelx_serve(monkeypatch):
     assert lanzados == [], "se levanto un cliente de tuneles contra la propia API"
 
 
-def test_un_puerto_ajeno_no_se_confunde_con_stackhelx(monkeypatch):
+@pytest.mark.parametrize("cmdline", ["node /app/node_modules/.bin/vite serve", "python -m stackhelx mcp"])
+def test_un_puerto_ajeno_no_se_confunde_con_stackhelx(monkeypatch, cmdline):
     """La otra mitad: la guarda no puede frenar un tunel legitimo.
 
     Sin esto, un `return True` constante pasaria el test de arriba.
@@ -308,7 +314,7 @@ def test_un_puerto_ajeno_no_se_confunde_con_stackhelx(monkeypatch):
         tunnel.ports,
         "scan",
         lambda port: tunnel.ports.PortStatus(
-            port=port, free=False, pid=456, cmdline="node /app/node_modules/.bin/vite serve"
+            port=port, free=False, pid=456, cmdline=cmdline
         ),
     )
     assert tunnel.sirve_stackhelx(3000) is False

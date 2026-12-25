@@ -710,7 +710,7 @@ html[lang="es"] .masthead__lang-opt[data-lang-opt="es"] {
   color: var(--color-ink-2);
   padding: 0.15rem 0.4rem;
   background: var(--color-paper-3);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
   white-space: nowrap;
   align-self: center;
   cursor: help;
@@ -913,7 +913,7 @@ html[lang="es"] .masthead__lang-opt[data-lang-opt="es"] {
   background: color-mix(in oklch, var(--color-ok) 12%, transparent);
   border: var(--rule) solid var(--color-ok);
   padding: 0.25rem 0.5rem;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
@@ -1028,7 +1028,7 @@ html[lang="es"] .masthead__lang-opt[data-lang-opt="es"] {
 .env__status-badge {
   font-size: var(--text-xs);
   padding: 2px 6px;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
   font-weight: 600;
 }
 
@@ -1078,7 +1078,7 @@ html[lang="es"] .masthead__lang-opt[data-lang-opt="es"] {
   font-family: var(--font-mono);
   font-size: var(--text-xs);
   padding: 1px 6px;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
   background: var(--color-paper-3);
   border: var(--rule) solid var(--color-rule);
   color: var(--color-ink);
@@ -1227,7 +1227,7 @@ html[lang="es"] .masthead__lang-opt[data-lang-opt="es"] {
 .ports-modal__tabs .btn--quiet {
   font-size: var(--text-xs);
   padding: 0.2rem 0.55rem;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
   background: transparent;
   color: var(--color-ink-3);
   border: var(--rule) solid transparent;
@@ -1242,7 +1242,7 @@ html[lang="es"] .masthead__lang-opt[data-lang-opt="es"] {
 .ports-modal__tabs .btn--quiet.is-active {
   color: var(--color-ink);
   background: var(--color-paper-2);
-  border-color: var(--color-rule-subtle);
+  border-color: var(--color-rule);
   font-weight: 600;
 }
 
@@ -1275,7 +1275,7 @@ html[lang="es"] .masthead__lang-opt[data-lang-opt="es"] {
   color: var(--color-ink);
   background: var(--color-paper-2);
   border: var(--rule) solid var(--color-rule);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
   padding: 0.3rem 0.55rem;
 }
 
@@ -1342,7 +1342,7 @@ html[lang="es"] .masthead__lang-opt[data-lang-opt="es"] {
   color: var(--color-ink-2);
   background: var(--color-paper);
   border: var(--rule) solid var(--color-rule-strong);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
   padding: 0.15rem 0.5rem;
   cursor: pointer;
   white-space: nowrap;
@@ -1473,6 +1473,25 @@ html[lang="es"] .masthead__lang-opt[data-lang-opt="es"] {
 
 .flash[data-tone="bad"] {
   background: var(--color-bad);
+}
+
+/* Servidor caido: fijo arriba, porque el encabezado se va con el scroll y las
+ * tarjetas seguian diciendo "corriendo" como si nada. */
+.offline {
+  position: fixed;
+  z-index: 3;
+  inset-block-start: 0;
+  inset-inline: 0;
+  margin: 0;
+  padding: var(--space-sm) var(--space-gutter);
+  font-size: var(--text-sm);
+  text-align: center;
+  color: var(--color-paper);
+  background: var(--color-bad);
+}
+
+#projects[data-stale="true"] {
+  opacity: 0.55;
 }
 
 /* orphans ------------------------------------------------------------------ */
@@ -1921,7 +1940,7 @@ html[lang="es"] .masthead__lang-opt[data-lang-opt="es"] {
   font-size: var(--text-xs);
   background: var(--color-paper);
   border: var(--rule) solid var(--color-rule);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
   padding: var(--space-xs) var(--space-sm);
   margin: 0;
   white-space: pre;

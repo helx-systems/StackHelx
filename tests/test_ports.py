@@ -106,7 +106,9 @@ def test_next_free_salta_el_ocupado(listener):
     En produccion se lo llama con un puerto declarado por el usuario, tipo 3000,
     donde 20 sobran."""
     _, port = listener
-    assert ports.next_free(port, limit=500) != port
+    libre = ports.next_free(port, limit=500)
+    with socket.create_server(("127.0.0.1", libre)):
+        assert ports.next_free(port, limit=500) not in (port, libre)
 
 
 def test_puerto_fuera_de_rango():
@@ -133,6 +135,7 @@ def test_proxy_owner_reconoce_a_docker_y_deja_pasar_al_resto():
     # Es la linea que decide si `up` cancela o sigue con el stack a medio levantar.
     proxy = ports.PortStatus(5432, False, 4436, "wslrelay.exe")
     assert ports.proxy_owner(proxy) == "WSL"
+    assert ports.proxy_owner(ports.PortStatus(5432, False, 4436, "WSLRelay.exe")) == "WSL"
     assert ports.proxy_owner(ports.PortStatus(3000, False, 99, "node.exe")) is None
     assert ports.proxy_owner(ports.PortStatus(3000, True)) is None
 
@@ -253,8 +256,9 @@ def test_suggest_alternative_when_free(free_ports):
 
 
 def test_suggest_alternative_excludes_ports(free_ports):
-    ports_list = free_ports(3)
-    p0, p1 = ports_list[0], ports_list[1]
+    # El excluido es justo el que sugeriria sin la exclusion.
+    (p0,) = free_ports(1)
+    p1 = ports.suggest_alternative(p0, exclude={p0})
     suggested = ports.suggest_alternative(p0, exclude={p0, p1})
     assert suggested not in {p0, p1}
     assert ports.is_free(suggested)
@@ -333,15 +337,34 @@ def test_system_listeners_cwd_denegado_no_rompe(listener):
     assert all(s.cwd is None or isinstance(s.cwd, str) for s in items)
 
 
-def test_bind_free_detecta_ipv6_wildcard():
+@pytest.mark.parametrize("host", ["::1", "::"])
+def test_bind_free_detecta_ipv6(host):
     if not getattr(socket, "has_ipv6", False):
         pytest.skip("Sin soporte IPv6")
     sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
     try:
-        sock.bind(("::1", 0))
+        sock.bind((host, 0))
         sock.listen(1)
         port = sock.getsockname()[1]
         assert ports._bind_free(port) is False
         assert ports.is_free(port) is False
     finally:
         sock.close()
+
+
+def test_system_listeners_un_puerto_en_dos_procesos_son_dos_filas(free_ports):
+    """Un proceso en 127.0.0.1 y otro en [::1]: juntarlos esconde a uno."""
+    (port,) = free_ports(1)
+    codigo = (
+        f"import socket; s = socket.socket(socket.AF_INET6); s.bind(('::1', {port})); s.listen(); "
+        "print('ya', flush=True); input()"
+    )
+    with socket.create_server(("127.0.0.1", port)):
+        otro = subprocess.Popen([sys.executable, "-c", codigo], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            if otro.stdout.readline().strip() != "ya":
+                pytest.skip("Sin loopback IPv6")
+            filas = [s for s in ports.system_listeners() if s.port == port]
+            assert len({s.pid for s in filas}) == 2
+        finally:
+            otro.communicate("\n", timeout=10)

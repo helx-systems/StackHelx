@@ -124,11 +124,6 @@ async function loadAvailableEditors() {
 
 /* token ------------------------------------------------------------------- */
 
-function getCookieToken() {
-  const match = document.cookie.match(/(?:^|; )stackhelx_token=([^;]*)/);
-  return match ? decodeURIComponent(match[1]) : "";
-}
-
 function readToken() {
   const url = new URL(window.location.href);
   const fromUrl = url.searchParams.get("token");
@@ -145,12 +140,22 @@ function readToken() {
     sessionStorage.getItem("stackhelx.token") ||
     localStorage.getItem("portmaster.token") ||
     sessionStorage.getItem("portmaster.token") ||
-    getCookieToken() ||
     ""
   );
 }
 
 let token = readToken();
+
+function downloadJson(text, name) {
+  const url = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
 
 async function api(path, options = {}) {
   const response = await fetch(path, {
@@ -1340,7 +1345,7 @@ function renderGraph(project, entry) {
   });
 
   nodeMap.forEach((node) => {
-    let dotColor = "var(--color-ink-4)";
+    let dotColor = "var(--color-ink-3)";
     if (node.state === "ready") dotColor = "var(--color-ok)";
     else if (node.state === "starting") dotColor = "var(--color-warn)";
     else if (node.state === "error") dotColor = "var(--color-bad)";
@@ -1679,9 +1684,16 @@ function render(projects, data) {
     }
   }
 
-  ui.projects.replaceChildren(
-    ...projects.map((project) => cards.get(project.id).root),
-  );
+  // Solo si cambio el conjunto o el orden: reinsertar una tarjeta le saca el
+  // foco y la seleccion, y esto corre cada 2.5s mientras se escribe en ella.
+  const roots = projects.map((project) => cards.get(project.id).root);
+  const actuales = ui.projects.children;
+  if (actuales.length !== roots.length || roots.some((root, i) => actuales[i] !== root)) {
+    const foco = document.activeElement;
+    ui.projects.replaceChildren(...roots);
+    // Al arrancar o fallar una tarjeta cambia de lugar: el foco va con ella.
+    if (ui.projects.contains(foco)) foco.focus({ preventScroll: true });
+  }
   ui.projects.setAttribute("aria-busy", "false");
   hayProyectos = data.registered > 0;
   updateDocker(data.docker || { needed: false, down: false });
@@ -2008,6 +2020,22 @@ function renderLoadError(message) {
   ui.projects.replaceChildren(box);
 }
 
+function setOffline(down, body = "") {
+  const banner = document.getElementById("offline");
+  ui.projects.dataset.stale = String(down);
+  // El texto se pone una sola vez: es un `alert`, y repetirlo en cada sondeo se
+  // lo lee de nuevo al que usa un lector de pantalla.
+  if (down && banner.hidden) {
+    const hora = lastLoad ? lastLoad.toLocaleTimeString() : "";
+    banner.textContent = hora
+      ? `${body} ${tr(`Showing data from ${hora}.`, `Los datos son de las ${hora}.`)}`
+      : body;
+  }
+  banner.hidden = !down;
+}
+
+let lastLoad = null;
+
 async function refresh() {
   if (refreshAbortController) {
     refreshAbortController.abort();
@@ -2026,6 +2054,8 @@ async function refresh() {
       n === 1 ? tr("project", "proyecto") : tr("projects", "proyectos")
     }`;
     ui.connection.dataset.down = "false";
+    setOffline(false);
+    lastLoad = new Date();
   } catch (error) {
     if (error.name === "AbortError") return;
     const kind = classifyLoadError(error);
@@ -2034,6 +2064,7 @@ async function refresh() {
       kind === "offline" ? text.head : `${text.head} · ${error.message}`;
     ui.connection.dataset.down = "true";
     ui.projects.setAttribute("aria-busy", "false");
+    setOffline(kind === "offline", text.body);
     // Con tarjetas ya pintadas se conservan (datos viejos, y el encabezado avisa).
     // Sin ellas el cuerpo se quedaba en "Cargando" para siempre.
     if (cards.size === 0) renderLoadError(text.body);
@@ -2348,6 +2379,15 @@ if (ui.path && ui.pathSuggestions) {
 }
 
 /* importacion de proyectos en JSON --------------------------------------- */
+
+document.getElementById("btn-export").addEventListener("click", async () => {
+  try {
+    const rutas = await api("/api/projects/export");
+    downloadJson(JSON.stringify(rutas, null, 2), "stackhelx-projects.json");
+  } catch (error) {
+    flash(error.message);
+  }
+});
 
 const btnImport = document.getElementById("btn-import");
 const fileImport = document.getElementById("file-import");
@@ -2813,15 +2853,7 @@ if (ui.btnMcpModal && ui.mcpModal) {
     ui.btnMcpDownloadJson.addEventListener("click", () => {
       const text = ui.mcpJsonSnippet ? ui.mcpJsonSnippet.textContent : "";
       if (!text) return;
-      const blob = new Blob([text], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = "stackhelx-mcp.json";
-      document.body.append(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+      downloadJson(text, "stackhelx-mcp.json");
     });
   }
 

@@ -84,7 +84,7 @@ que `cwd`. Un `stack.yaml` ajeno no puede pedir el `.env` de otro proyecto tuyo.
 
 La precedencia de variables es:
 1. `os.environ` del sistema anfitrión.
-2. `~/.stackhelx/env.global` (bóveda global de variables compartidas, si existe).
+2. `~/.stackhelx/env.global` (bóveda global de variables compartidas, si existe; con `STACKHELX_HOME`, el de esa carpeta).
 3. Archivos listados en `env_file` (en orden de aparición).
 4. `env:` declarado explícitamente en el servicio.
 

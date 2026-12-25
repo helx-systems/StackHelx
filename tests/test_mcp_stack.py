@@ -302,3 +302,22 @@ def test_el_token_no_sale_por_un_proxy_del_entorno(serve):
         env=env, capture_output=True, text=True, timeout=30,
     )
     assert "version" in done.stdout, done.stderr[-500:]
+
+
+def test_down_no_apaga_lo_que_se_inicio_por_fuera(serve, tmp_path, free_ports):
+    """Contestar "detenido" con el servidor arriba seria mentirle al agente."""
+    (puerto,) = free_ports(1)
+    raiz = _proyecto(tmp_path, puerto, SANO)
+    (raiz / "stack.yaml").write_text("services:\n  web:\n    command: echo web\n    ready: listen\n", encoding="utf-8")
+    proc = subprocess.Popen([sys.executable, str(raiz / "srv.py"), str(puerto)], cwd=raiz, stdout=subprocess.DEVNULL)
+    try:
+        limite = time.monotonic() + 15
+        while not ports.accepts(puerto) and time.monotonic() < limite:
+            time.sleep(0.05)
+        client.request("POST", "/api/projects", {"path": str(raiz)}, port=serve)
+        texto, fallo = _llamar("stackhelx_down", path=str(raiz))
+        assert fallo and str(puerto) in texto and "fuera de StackHelx" in texto, texto
+        assert ports.accepts(puerto)
+    finally:
+        proc.kill()
+        proc.wait()

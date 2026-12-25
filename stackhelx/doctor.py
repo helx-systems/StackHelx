@@ -163,26 +163,11 @@ def _compartidos(root: Path, services: list[config.Service]) -> list[Check]:
 
 
 def _parse_env_keys(path: Path) -> dict[str, str]:
-    """Claves y valores de un .env. Lo que no entienda queda afuera.
-
-    ponytail: parte en el primer `=`, saltea vacias y comentarios, y nada mas.
-    Sin comillas, escapes, `export` ni valores multilinea. El techo: un archivo
-    con un valor de varias lineas lee la segunda como una clave rara y la da
-    por faltante. El dia que aparezca uno, hay librerias para esto.
-    """
-    result = {}
+    """Claves y valores de un .env. Un acento en latin-1 no lo vuelve ilegible."""
     try:
-        content = path.read_text(encoding="utf-8", errors="replace")
+        return config.parse_env_text(path.read_text(encoding="utf-8-sig", errors="replace"))
     except OSError:
-        return result
-    for line in content.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if "=" in line:
-            k, v = line.split("=", 1)
-            result[k.strip()] = v.strip()
-    return result
+        return {}
 
 
 _PLACEHOLDER_SECRETS = {

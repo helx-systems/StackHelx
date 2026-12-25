@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import subprocess
 import sys
@@ -459,15 +460,11 @@ def test_mcp_no_contesta_ninguna_notificacion():
         assert mcp.handle_request(req) is None, method
 
 
-def test_mcp_una_peticion_con_id_si_se_contesta():
-    """La otra mitad: sin esto, `if "id" not in req` podria callar todo."""
-    res = mcp.handle_request({"jsonrpc": "2.0", "id": 7, "method": "tools/list"})
-    assert res is not None
-    assert res["id"] == 7
-
-
 def test_mcp_tool_call_doctor(tmp_path):
-    """Prueba que stackhelx_doctor ejecuta los checks sin crash."""
+    """El agente ve que chequeo fallo y por que, no solo el nivel."""
+    (tmp_path / ".env.example").write_text("FALTA_ESTA=x\n", encoding="utf-8")
+    (tmp_path / ".env").write_text("OTRA=1\n", encoding="utf-8")
+    (tmp_path / "stack.yaml").write_text("services:\n  web:\n    command: echo web\n    port: 3000\n", encoding="utf-8")
     req = {
         "jsonrpc": "2.0",
         "id": 30,
@@ -477,7 +474,7 @@ def test_mcp_tool_call_doctor(tmp_path):
     res = mcp.handle_request(req)
     assert res["result"].get("isError") is not True, res["result"]
     text = res["result"]["content"][0]["text"]
-    assert "[OK]" in text or "[WARN]" in text or "[FAIL]" in text
+    assert [linea for linea in text.splitlines() if linea.startswith("[WARN]") and "FALTA_ESTA" in linea]
 
 
 def test_mcp_tool_call_history(tmp_path, monkeypatch):
@@ -531,27 +528,22 @@ def test_mcp_share_rechaza_puerto_ajeno(tmp_path):
 
 
 def test_mcp_action_budget_limit(monkeypatch):
-    with mcp._action_lock:
-        mcp._action_timestamps.clear()
+    """Cuenta las llamadas de verdad, y las viejas dejan de contar."""
+    monkeypatch.setattr(mcp, "_MAX_ACTIONS_PER_WINDOW", 2)
+    monkeypatch.setattr(mcp, "_action_timestamps", mcp.collections.deque())
 
-    # Simular que se consumieron todas las acciones de la ventana
-    now = time.monotonic()
-    with mcp._action_lock:
-        mcp._action_timestamps.extend([now] * mcp._MAX_ACTIONS_PER_WINDOW)
+    def pedir():
+        res = mcp.handle_request({
+            "jsonrpc": "2.0", "id": 34, "method": "tools/call",
+            "params": {"name": "stackhelx_ports", "arguments": {"ports": [8080]}},
+        })
+        return "Límite de acciones MCP excedido" in res["result"]["content"][0]["text"]
 
-    req = {
-        "jsonrpc": "2.0",
-        "id": 34,
-        "method": "tools/call",
-        "params": {"name": "stackhelx_ports", "arguments": {"ports": [8080]}},
-    }
-    res = mcp.handle_request(req)
-    assert res["result"].get("isError") is True
-    assert "Límite de acciones MCP excedido" in res["result"]["content"][0]["text"]
-
-    # Limpiar estado
-    with mcp._action_lock:
-        mcp._action_timestamps.clear()
+    assert [pedir(), pedir(), pedir()] == [False, False, True]
+    vencidas = [t - mcp._ACTION_BUDGET_WINDOW - 1 for t in mcp._action_timestamps]
+    mcp._action_timestamps.clear()
+    mcp._action_timestamps.extend(vencidas)
+    assert pedir() is False
 
 
 def test_mcp_telemetry_records_success(tmp_path):
@@ -613,3 +605,71 @@ def test_mcp_telemetry_records_error_and_rate_limit():
 
 
 
+
+
+def test_history_encuentra_el_proyecto_desde_una_subcarpeta_y_con_ruta_relativa(tmp_path, monkeypatch):
+    monkeypatch.setattr(mcp.registry, "HOME", tmp_path / "home")
+    raiz = tmp_path / "app"
+    (raiz / "src").mkdir(parents=True)
+    (raiz / "stack.yaml").write_text("services:\n  web:\n    command: echo x\n", encoding="utf-8")
+    mcp.history.append(mcp.registry.project_id(raiz.resolve()), {"result": "running"})
+    monkeypatch.chdir(raiz)
+    for ruta in (str(raiz), str(raiz / "src"), ".", "src"):
+        assert len(json.loads(mcp._execute_tool("stackhelx_history", {"path": ruta}))["entries"]) == 1, ruta
+
+
+def test_free_port_no_mata_al_serve_que_lleva_los_stacks(tmp_path, free_ports):
+    (port,) = free_ports(1)
+    serve = subprocess.Popen(
+        [sys.executable, "-m", "stackhelx", "serve", "--port", str(port), "--no-open"],
+        env={**os.environ, "STACKHELX_HOME": str(tmp_path / "home")},
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        limite = time.monotonic() + 20
+        while not ports.accepts(port) and time.monotonic() < limite:
+            time.sleep(0.05)
+        with pytest.raises(ValueError, match="serve"):
+            mcp._execute_tool("stackhelx_free_port", {"port": port})
+        assert ports.accepts(port)
+    finally:
+        runner._terminate_tree(serve)
+
+
+def test_mcp_share_rechaza_el_puerto_de_la_interfaz(tmp_path, monkeypatch):
+    """Aunque el stack lo declare: publicarlo expone una API que ejecuta comandos."""
+    abiertos = []
+    monkeypatch.setattr(mcp.tunnel, "start_tunnel", lambda *a, **k: abiertos.append(a))
+    puerto = mcp.doctor.UI_PORT
+    (tmp_path / "stack.yaml").write_text(
+        f"services:\n  web:\n    command: echo web\n    port: {puerto}\n", encoding="utf-8"
+    )
+    res = mcp.handle_request({
+        "jsonrpc": "2.0", "id": 90, "method": "tools/call",
+        "params": {"name": "stackhelx_share", "arguments": {"port": puerto, "path": str(tmp_path)}},
+    })
+    assert res["result"].get("isError") is True
+    assert abiertos == []
+
+
+def test_mcp_run_pasa_los_argumentos_al_script(tmp_path):
+    (tmp_path / "eco.py").write_text("import sys; print('recibi', sys.argv[1:])", encoding="utf-8")
+    (tmp_path / "stack.yaml").write_text(
+        f"services:\n  web:\n    command: echo web\nscripts:\n  eco: '\"{sys.executable}\" eco.py'\n", encoding="utf-8"
+    )
+    res = mcp.handle_request({
+        "jsonrpc": "2.0", "id": 91, "method": "tools/call",
+        "params": {"name": "stackhelx_run", "arguments": {"script": "eco", "args": ["uno", "dos tres"], "path": str(tmp_path)}},
+    })
+    assert "recibi ['uno', 'dos tres']" in res["result"]["content"][0]["text"]
+
+
+def test_lo_que_se_imprime_no_llega_al_protocolo():
+    """Un subproceso hereda el descriptor 1, no `sys.stdout`: se prueba ahi."""
+    codigo = (
+        "import os; from stackhelx import mcp; p = mcp._reservar_stdout(); "
+        "os.system('echo RUIDO'); print('PROTOCOLO', file=p, flush=True)"
+    )
+    done = subprocess.run([sys.executable, "-c", codigo], capture_output=True, text=True, timeout=30)
+    assert done.stdout.split() == ["PROTOCOLO"]
+    assert "RUIDO" in done.stderr

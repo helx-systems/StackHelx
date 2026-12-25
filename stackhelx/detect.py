@@ -34,7 +34,15 @@ try:  # Python 3.11+
 except ModuleNotFoundError:  # pragma: no cover - solo en Python 3.10
     import tomli as tomllib
 
-from .config import CONFIG_NAMES, ConfigError, Service, Stack, find, load
+from .config import (
+    CONFIG_NAMES,
+    ConfigError,
+    Service,
+    Stack,
+    find,
+    load,
+    parse_env_text,
+)
 
 COMPOSE_NAMES = ("compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml")
 
@@ -260,7 +268,12 @@ def freeze(root: Path) -> Path:
         raise ConfigError(
             f"No se detecto nada conocido en {root} (compose, package.json, manage.py)"
         )
-    target.write_text(to_yaml(stack), encoding="utf-8")
+    try:
+        # "x": si alguien lo creo entre el chequeo y aca, el suyo gana.
+        with target.open("x", encoding="utf-8") as archivo:
+            archivo.write(to_yaml(stack))
+    except FileExistsError:
+        raise ConfigError(f"{root} ya tiene un stack.yaml. No se sobreescribe.") from None
     return target
 
 
@@ -454,14 +467,7 @@ def _dotenv(root: Path) -> dict[str, str]:
     proyectos que parametrizan el puerto del frontend. Los valores no se
     loguean ni se pasan a ningun proceso.
     """
-    values = {}
-    for line in _read(root / ".env").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        values[key.strip()] = value.strip().strip("\"'")
-    return values
+    return parse_env_text(_read(root / ".env"))
 
 
 def _valid(value: object) -> int | None:

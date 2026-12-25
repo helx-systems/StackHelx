@@ -173,15 +173,23 @@ class Session:
     # Un stack detenido porque el usuario apreto Apagar y uno que se murio solo
     # llegan al mismo estado por caminos distintos. Solo el segundo es noticia.
     stopped_by_user: bool = False
+    # Pidieron apagar mientras cambiaba de perfil: el nuevo no arranca.
+    abort_switch: bool = False
+    # Procesos que arranco un `serve` anterior: servicio -> (pid, create_time).
+    survivors: dict[str, tuple[int, float]] = field(default_factory=dict)
+    _shutdown_lock: threading.Lock = field(default_factory=threading.Lock)
 
-    def start(self) -> None:
+    def _new_engine(self) -> runner.Runner:
         # force_terminal=False no es redundante con no_color: Rich mira FORCE_COLOR
         # del entorno y decide que el sink es una terminal, y no_color saca los
         # colores pero deja el dim, que llega al navegador como "[2m|[0m".
         console = Console(
             file=self.sink, force_terminal=False, no_color=True, width=160, soft_wrap=True
         )
-        self.engine = runner.Runner(self.stack, console=console)
+        return runner.Runner(self.stack, console=console, on_change=_save_sessions_state)
+
+    def start(self) -> None:
+        self.engine = self._new_engine()
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
@@ -204,18 +212,28 @@ class Session:
                 "services": [p.service.name for p in self.engine.procs if p.ready],
             })
             
-            self.state = "running"
+            with sessions_lock:
+                # Si ya pidieron apagar, "stopping" manda.
+                if self.state == "starting":
+                    self.state = "running"
             threading.Thread(target=self._probe_late_http, daemon=True).start()
             if all(proc.service.detached for proc in self.engine.procs):
                 return
             self.engine.follow()
-            if self.state != "stopping":
-                self.state = "stopped"
+            with sessions_lock:
+                if self.state not in ("stopping", "error"):
+                    self.state = "stopped"
             _save_sessions_state()
         except Exception as exc:  # el hilo no debe morir en silencio
             dur_total = time.monotonic() - t0
             self.error = runner.clean_error_message(str(exc))
-            self.state = "error"
+            # Antes de decir "error": en ese estado la interfaz no ofrece Apagar
+            # y el proximo arranque reemplaza la sesion, o sea que lo que siga
+            # vivo queda sin dueno.
+            self.engine.down()
+            with sessions_lock:
+                if self.state != "stopping":
+                    self.state = "error"
             history.append(pid, {
                 "project": self.stack.name,
                 "profile": self.profile,
@@ -241,40 +259,75 @@ class Session:
         threading.Thread(target=self._restart, args=(name,), daemon=True).start()
 
     def _restart(self, name: str) -> None:
-        assert self.engine is not None
+        engine = self.engine
+        assert engine is not None
         # El servicio vuelve con un `Proc` nuevo y su propio sondeo: lo que
         # sabiamos de la vida anterior deja de valer.
         self.late_http.discard(name)
         try:
-            self.engine.restart(name)
+            engine.restart(name)
+            self.error = None
         except Exception as exc:  # el hilo no debe morir en silencio
-            self.error = runner.clean_error_message(str(exc))
-            self.state = "error"
+            with sessions_lock:
+                # Apagar o cambiar de perfil aborta el reinicio: el estado ya es
+                # de ellos, y `self.engine` puede ser el del perfil nuevo.
+                if self.engine is not engine or self.state != "running":
+                    return
+                self.error = runner.clean_error_message(str(exc))
+                # Con otro servicio vivo el stack sigue corriendo: "error"
+                # esconderia Apagar y el proximo arranque perderia a los demas.
+                if not any(p.service.detached or p.popen.poll() is None for p in engine.procs):
+                    self.state = "error"
             log.warning("reinicio de %s fallo: %s", name, exc)
 
     def switch_profile_async(self, new_profile: str | None) -> None:
-        """Conmuta el perfil en caliente apagando servicios y arrancando el nuevo perfil."""
+        """Conmuta el perfil en caliente. Se llama con `sessions_lock` tomado."""
         self.state = "stopping"
+        self.abort_switch = False
         threading.Thread(target=self._switch_profile, args=(new_profile,), daemon=True).start()
 
     def _switch_profile(self, new_profile: str | None) -> None:
-        self.stop()
-        self.profile = new_profile
-        self.error = None
-        self.late_http.clear()
-        self.stopped_by_user = False
-        self.state = "starting"
+        limpio = self._shutdown()
+        with sessions_lock:
+            if self.abort_switch or not limpio:
+                self.state = "stopped" if limpio else "running"
+            else:
+                self.profile = new_profile
+                self.error = None
+                self.late_http.clear()
+                self.stopped_by_user = False
+                self.engine = self._new_engine()
+                self.thread = threading.current_thread()
+                self.state = "starting"
+        if self.state != "starting":
+            _save_sessions_state()
+            return
         self.sink.write(
             f"\n[stackhelx] Conmutando al perfil '{new_profile or 'default'}'...\n"
         )
-        console = Console(
-            file=self.sink, force_terminal=False, no_color=True, width=160, soft_wrap=True
-        )
-        self.engine = runner.Runner(self.stack, console=console)
-        self.thread = threading.current_thread()
         self._run()
 
     def stop(self) -> None:
+        # Lo que no se pudo cerrar sigue siendo nuestro: "stopped" seria mentira.
+        self.state = "stopped" if self._shutdown() else "running"
+        _save_sessions_state()
+
+    def _shutdown(self) -> bool:
+        """Baja los servicios sin tocar `state`. False si quedo alguno vivo.
+
+        De a uno: el segundo espera al primero. `Runner.down` no hace nada si ya
+        hay otro bajando, y quien preguntaba recibia "apagado" con los procesos
+        todavia vivos.
+        """
+        with self._shutdown_lock:
+            try:
+                return self._shutdown_once()
+            except Exception as exc:  # sin esto quedaba "stopping" para siempre
+                self.error = f"no se pudo apagar: {exc}"
+                log.warning("apagado de %s fallo: %s", self.stack.name, exc)
+                return False
+
+    def _shutdown_once(self) -> bool:
         self.stopped_by_user = True
         if self.engine is not None:
             # Apagar mientras arranca: el hilo de arranque es el que sabe que
@@ -293,30 +346,21 @@ class Session:
             self.engine.down()
         else:
             # Sin engine: la sesion sobrevivio a un reinicio del servidor, o
-            # nadie arranco esto desde aca y solo hay que bajar lo que este vivo.
-            # Un contenedor no es hijo nuestro y no se apaga matando el pid del
-            # puerto: ese pid es el proxy de Docker, y matarlo deja el
-            # contenedor corriendo sin publicar. El `stop:` del servicio es lo
-            # unico que lo baja de verdad.
-            sueltos = []
+            # nadie arranco esto desde aca. Se baja con el `stop:` del servicio o
+            # por la identidad que anoto el `serve` anterior, nunca por el
+            # puerto: ahi puede estar escuchando un programa que no es nuestro.
             for service in reversed(list(self.stack.services.values())):
                 if service.stop:
                     runner.run_stop(service)
-                elif service.port:
-                    sueltos.append(service.port)
-            scanned = ports.scan_many(sueltos)
-            for status in scanned.values():
-                if not status.free and status.pid is not None:
-                    if ports.proxy_owner(status) is not None:
-                        # El pid es el proxy de Docker: matarlo deja el
-                        # contenedor corriendo sin publicar.
-                        continue
-                    try:
-                        ports.kill(status.pid, status.create_time, port=status.port)
-                    except Exception:
-                        pass
-        self.state = "stopped"
-        _save_sessions_state()
+            self.survivors = {
+                name: visto
+                for name, visto in self.survivors.items()
+                if not runner.terminate_survivor(*visto)
+            }
+            if self.survivors:
+                self.error = f"no se pudo cerrar: {', '.join(self.survivors)}"
+                return False
+        return True
 
     def _probe_late_http(self) -> None:
         """Vuelve a preguntarle a los puertos que no contestaron al arrancar.
@@ -353,6 +397,19 @@ class Session:
                     self.late_http.add(name)
                     log.info("%s contesto HTTP al re-sondear el puerto %d", name, port)
 
+    def identities(self) -> dict[str, tuple[int, float]]:
+        """Pid y create_time de cada proceso vivo, para que otro `serve` pueda bajarlos."""
+        if self.engine is None:
+            return self.survivors
+        vistos = {}
+        for proc in list(self.engine.procs):
+            if proc.popen.poll() is None:
+                with contextlib.suppress(psutil.NoSuchProcess):
+                    vistos[proc.service.name] = (
+                        proc.popen.pid, psutil.Process(proc.popen.pid).create_time()
+                    )
+        return vistos
+
     def service_ports(self) -> dict[str, int]:
         """Puertos descubiertos al arrancar, para los servicios que no los declaran."""
         if self.engine is None:
@@ -378,20 +435,23 @@ class Session:
         if self.state in ("stopped", "error"):
             return {}
         if self.engine is None:
-            # Sesion recuperada tras reiniciar el servidor: no tenemos los
-            # procesos, tenemos los puertos. Devolver {} dejaba la tarjeta
-            # diciendo "corriendo" con la lista de servicios vacia.
-            declarados = {n: s.port for n, s in self.stack.services.items() if s.port}
-            scanned = ports.scan_many(list(declarados.values()))
+            # Sesion recuperada tras reiniciar el servidor: valen los procesos
+            # que anoto el anterior. El puerto solo habla por un contenedor, que
+            # no es hijo de nadie; en los demas puede ser de otro programa.
+            contenedores = {n: s.port for n, s in self.stack.services.items() if s.detached and s.port}
+            scanned = ports.scan_many(list(contenedores.values()))
             return {
-                name: "ready" if not scanned[port].free else "stopped"
-                for name, port in declarados.items()
+                name: "ready"
+                if (name in contenedores and not scanned[contenedores[name]].free)
+                or (name in self.survivors and runner.survivor(*self.survivors[name]))
+                else "stopped"
+                for name in (s.name for s in self.stack.resolve(self.profile))
             }
         states = {}
         for proc in self.engine.procs:
             # Durante un reinicio el proceso viejo ya murio y el nuevo todavia no
             # existe. Sin esto, "se cayo solo" se dispararia con cada Reiniciar.
-            if self.engine.restarting:
+            if proc.service.name in self.engine.restarting:
                 states[proc.service.name] = "starting"
             elif proc.popen.poll() is not None and not proc.service.detached:
                 states[proc.service.name] = "stopped"
@@ -403,6 +463,7 @@ class Session:
 sessions: dict[str, Session] = {}
 selected_profiles: dict[str, str | None] = {}
 sessions_lock = threading.Lock()
+_sessions_file_lock = threading.Lock()
 limiter = RateLimit()
 
 
@@ -578,17 +639,24 @@ def _sessions_file() -> Path:
 
 def _save_sessions_state() -> None:
     try:
-        data = {}
-        with sessions_lock:
-            for pid, session in sessions.items():
-                if session.state in ("starting", "running"):
-                    data[pid] = {
-                        "path": str(session.stack.path),
-                        "profile": session.profile,
-                        "state": session.state,
-                    }
-        registry.HOME.mkdir(parents=True, exist_ok=True)
-        _sessions_file().write_text(json.dumps(data, indent=2), encoding="utf-8")
+        # Un solo escritor a la vez, desde la foto hasta el reemplazo: si no, una
+        # foto vieja podia pisar a la nueva.
+        with _sessions_file_lock:
+            data = {}
+            with sessions_lock:
+                for pid, session in sessions.items():
+                    if session.state in ("starting", "running", "stopping"):
+                        data[pid] = {
+                            "path": str(session.stack.path),
+                            "profile": session.profile,
+                            "state": session.state,
+                            "procs": session.identities(),
+                        }
+            registry.HOME.mkdir(parents=True, exist_ok=True)
+            # Con el pid: dos `serve` en puertos distintos comparten la carpeta.
+            tmp = _sessions_file().with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            registry.replace_file(tmp, _sessions_file())
     except Exception as exc:
         log.warning("no se pudo guardar estado de sesiones: %s", exc)
 
@@ -609,14 +677,18 @@ def _load_sessions_state() -> None:
                 if not path or not path.is_dir():
                     continue
                 try:
-                    stack = detect.stack_for(path)
-                except config.ConfigError:
+                    session = Session(detect.stack_for(path), item.get("profile"), state="running")
+                    session.survivors = {
+                        name: (int(visto[0]), float(visto[1]))
+                        for name, visto in (item.get("procs") or {}).items()
+                        if runner.survivor(int(visto[0]), float(visto[1]))
+                    }
+                    recuperable = "ready" in session.service_states().values()
+                except (config.ConfigError, AttributeError, IndexError, TypeError, ValueError) as exc:
+                    # Una entrada rota no puede dejar sin dueno a las demas.
+                    log.warning("sesion guardada de %s ignorada: %s", path, exc)
                     continue
-                scanned = ports.scan_many([s.port for s in stack.services.values() if s.port])
-                any_busy = any(not status.free for status in scanned.values())
-                if any_busy and pid not in sessions:
-                    session = Session(stack, item.get("profile"))
-                    session.state = "running"
+                if pid not in sessions and recuperable:
                     sessions[pid] = session
     except Exception as exc:
         log.warning("no se pudo cargar estado de sesiones: %s", exc)
@@ -1086,7 +1158,11 @@ def create_app(token: str | None = None) -> FastAPI:
 
     @app.post("/api/projects/import", dependencies=[quota("write", QUOTA_WRITE), Depends(require_token)])
     def import_projects(paths_list: list[str]) -> dict:
-        imported = registry.import_data(paths_list)
+        try:
+            imported = registry.import_data(paths_list)
+        except registry.RegistryError as exc:
+            log.warning("importacion rechazada: %s", exc)
+            raise HTTPException(409, str(exc))
         return {"imported": imported, "count": len(imported)}
 
     # Despues de `/export`: declarada antes, se la llevaria como si fuera un pid.
@@ -1101,10 +1177,22 @@ def create_app(token: str | None = None) -> FastAPI:
     def drop_project(pid: str) -> dict:
         path = _lookup(pid)
         with sessions_lock:
-            session = sessions.pop(pid, None)
+            session = sessions.get(pid)
+            if session is not None:
+                session.abort_switch = True
         if session is not None:
             session.stop()
-        if not registry.remove(pid):
+            if session.state != "stopped":
+                # Quitarlo igual dejaria sus procesos corriendo sin dueno.
+                raise HTTPException(409, session.error or "el stack no se pudo apagar")
+            with sessions_lock:
+                sessions.pop(pid, None)
+        try:
+            quitado = registry.remove(pid)
+        except registry.RegistryError as exc:
+            log.warning("baja de proyecto rechazada: %s", exc)
+            raise HTTPException(409, str(exc))
+        if not quitado:
             raise HTTPException(404, "proyecto desconocido")
         _olvidar_stack(path)
         return {"ok": True}
@@ -1178,8 +1266,10 @@ def create_app(token: str | None = None) -> FastAPI:
             raise HTTPException(400, str(exc))
 
         with sessions_lock:
-            selected_profiles[pid] = body.profile
             session = sessions.get(pid)
+            if session is not None and session.state == "stopping":
+                raise HTTPException(409, "el stack se esta apagando")
+            selected_profiles[pid] = body.profile
             is_running = session is not None and session.state in ("starting", "running")
             if is_running:
                 session.switch_profile_async(body.profile)
@@ -1205,8 +1295,10 @@ def create_app(token: str | None = None) -> FastAPI:
                     raise HTTPException(400, str(exc))
                 session = Session(stack, None)
                 sessions[pid] = session
-        if session.state != "stopping":
-            session.stop_async()
+            if session.state == "stopping":
+                session.abort_switch = True
+            else:
+                session.stop_async()
         return {"ok": True}
 
     @app.post(
@@ -1230,6 +1322,8 @@ def create_app(token: str | None = None) -> FastAPI:
         if name not in session.stack.services:
             log.info("reinicio rechazado en %s: servicio %r desconocido", pid, name)
             raise HTTPException(404, "ese servicio no esta en el stack")
+        if name in session.engine.restarting:
+            raise HTTPException(409, "ese servicio ya se esta reiniciando")
         session.restart_async(name)
         return {"ok": True}
 

@@ -11,6 +11,7 @@ import time
 from typing import Sequence
 
 from rich.console import Console
+from rich.markup import escape
 
 from . import config, registry, runner
 from .config import ConfigError, Stack
@@ -22,9 +23,7 @@ MAX_SALIDA = 8000
 def build_script_env(stack: Stack) -> dict[str, str]:
     """Entorno de ejecucion para scripts de proyecto."""
     env = dict(os.environ)
-    global_env = registry.HOME / "env.global"
-    if global_env.is_file():
-        env.update(config.parse_env_file(global_env))
+    env.update(registry.global_env())
     local_env = stack.root / ".env"
     if local_env.is_file():
         env.update(config.parse_env_file(local_env))
@@ -166,7 +165,7 @@ def run_script(
     env = build_script_env(stack)
 
     for idx, full_cmd in enumerate(commands):
-        console.print(f"[bold cyan]$[/] [dim]{full_cmd}[/]")
+        console.print(f"[bold cyan]$[/] [dim]{escape(full_cmd)}[/]")
         res = subprocess.run(
             full_cmd,
             shell=True,

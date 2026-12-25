@@ -388,7 +388,6 @@ def parse_env_file(path: Path) -> dict[str, str]:
     """Lee un archivo .env simple sin dependencias externas."""
     if not path.is_file():
         return {}
-    env: dict[str, str] = {}
     try:
         content = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError):
@@ -396,7 +395,12 @@ def parse_env_file(path: Path) -> dict[str, str]:
         # es lo que deja cualquier editor viejo en Windows, tumbaba el arranque
         # entero del stack en vez de quedarse sin esas variables.
         return {}
+    return parse_env_text(content)
 
+
+def parse_env_text(content: str) -> dict[str, str]:
+    """La unica lectura de un .env: `up`, `doctor` y la deteccion entienden lo mismo."""
+    env: dict[str, str] = {}
     for raw_line in content.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):

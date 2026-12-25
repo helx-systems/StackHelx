@@ -1,6 +1,14 @@
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
 import pytest
 
-from stackhelx import registry
+from stackhelx import detect, registry, runner, scripts
 
 
 def test_find_collisions(tmp_path, monkeypatch):
@@ -142,13 +150,13 @@ def test_project_for_por_cmdline_si_no_hay_cwd(tmp_path):
 def test_project_for_node_global_no_se_atribuye(tmp_path):
     p = tmp_path / "Portfolio"
     p.mkdir()
-    assert registry.project_for(str(tmp_path / "otro"), "node.exe server.js", [p]) is None
+    assert registry.project_for(str(tmp_path / "otro"), "node.exe server.js", [p], "node.exe") is None
 
 
 def test_project_for_prefijo_que_no_es_carpeta(tmp_path):
     p = tmp_path / "app"
     p.mkdir()
-    assert registry.project_for(str(tmp_path / "app2"), f"{tmp_path / 'app2' / 'x.js'}", [p]) is None
+    assert registry.project_for(str(tmp_path / "app2"), f"{tmp_path / 'app2' / 'x.js'}", [p], "node.exe") is None
 
 
 def test_project_for_herramienta_con_cwd_en_el_proyecto_no_se_atribuye(tmp_path):
@@ -240,3 +248,86 @@ def test_remove_distingue_registrado_de_desconocido(home_limpio):
 
     assert registry.remove(registry.project_id(a.resolve())) is True
     assert registry.paths() == [b.resolve()]
+
+
+@pytest.fixture
+def registro(tmp_path, monkeypatch):
+    monkeypatch.setattr(registry, "HOME", tmp_path / "home")
+    monkeypatch.setattr(registry, "PROJECTS", tmp_path / "home" / "projects.json")
+    return tmp_path / "home" / "projects.json"
+
+
+@pytest.mark.parametrize("contenido", ['["C:/uno", "C:/do', '{"no": "es una lista"}'])
+def test_un_registro_ilegible_no_se_pisa(tmp_path, registro, contenido):
+    """`paths()` contestaba [] y el `add` siguiente guardaba solo lo nuevo: un
+    archivo cortado a la mitad se convertia en la perdida de toda la lista."""
+    nuevo = _proyecto(tmp_path, "nuevo", "echo x")
+    registro.parent.mkdir()
+    registro.write_text(contenido, encoding="utf-8")
+
+    with pytest.raises(registry.RegistryError, match="projects.json"):
+        registry.add(nuevo)
+    with pytest.raises(registry.RegistryError, match="projects.json"):
+        registry.import_data([str(nuevo)])
+
+    assert registro.read_text(encoding="utf-8") == contenido
+
+
+def test_altas_simultaneas_desde_varios_procesos_no_se_pierden(tmp_path):
+    """`serve`, el CLI y un agente escriben el mismo archivo desde procesos
+    distintos: cada uno leia la lista vieja y el ultimo borraba lo de los demas."""
+    rutas = [_proyecto(tmp_path, f"p{i}", "echo x") for i in range(12)]
+    largada = tmp_path / "largada"
+    codigo = (
+        "import pathlib, sys, time\n"
+        "from stackhelx import registry\n"
+        "while not pathlib.Path(sys.argv[1]).exists(): time.sleep(0.005)\n"
+        "for ruta in sys.argv[2:]: registry.add(ruta)\n"
+    )
+    entorno = {**os.environ, "STACKHELX_HOME": str(tmp_path / "home")}
+    procesos = [
+        subprocess.Popen(
+            [sys.executable, "-c", codigo, str(largada), *map(str, rutas[i::4])],
+            env=entorno, stderr=subprocess.PIPE, text=True,
+        )
+        for i in range(4)
+    ]
+    time.sleep(1.5)  # que los cuatro terminen de importar y esperen juntos
+    largada.write_text("ya", encoding="utf-8")
+    errores = [p.communicate(timeout=60)[1] for p in procesos]
+
+    assert errores == [""] * 4
+    guardadas = json.loads((tmp_path / "home" / "projects.json").read_text(encoding="utf-8"))
+    assert guardadas == sorted(str(r.resolve()) for r in rutas)
+
+
+def test_env_global_sale_del_home_configurado_para_up_y_para_run(tmp_path, monkeypatch):
+    """`run` leia el de STACKHELX_HOME y `up` siempre el de ~/.stackhelx."""
+    propio, usuario = tmp_path / "propio", tmp_path / "usuario"
+    for home, valor in ((propio, "configurado"), (usuario / ".stackhelx", "del-usuario")):
+        home.mkdir(parents=True)
+        (home / "env.global").write_text(f"MI_GLOBAL={valor}\n", encoding="utf-8")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: usuario))
+    monkeypatch.setattr(registry, "HOME", propio)
+    stack = detect.stack_for(_proyecto(tmp_path, "app", "echo x"))
+
+    assert runner.build_env(stack.services["srv"])["MI_GLOBAL"] == "configurado"
+    assert scripts.build_script_env(stack)["MI_GLOBAL"] == "configurado"
+
+
+def test_guardar_espera_a_quien_esta_leyendo(tmp_path):
+    """En Windows no se reemplaza un archivo que otro tiene abierto, y la
+    interfaz lee estos cada 2.5s."""
+    destino, nuevo = tmp_path / "datos.json", tmp_path / "datos.tmp"
+    destino.write_text("viejo", encoding="utf-8")
+    nuevo.write_text("nuevo", encoding="utf-8")
+    lector = destino.open(encoding="utf-8")
+    threading.Timer(0.2, lector.close).start()
+    registry.replace_file(nuevo, destino)
+    assert destino.read_text(encoding="utf-8") == "nuevo"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="los permisos POSIX no existen en Windows")
+def test_el_token_solo_lo_lee_su_dueno(home_limpio):
+    registry.token()
+    assert (home_limpio / "token").stat().st_mode & 0o777 == 0o600

@@ -84,7 +84,7 @@ other projects.
 
 Variable precedence (from lowest to highest):
 1. Host `os.environ`.
-2. `~/.stackhelx/env.global` (global shared environment file, if present).
+2. `~/.stackhelx/env.global` (global shared environment file, if present; with `STACKHELX_HOME` set, the one in that folder).
 3. Files listed in `env_file` (in declaration order).
 4. Explicit `env:` key-values declared on the service.
 

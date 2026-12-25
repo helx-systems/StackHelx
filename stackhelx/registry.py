@@ -7,6 +7,7 @@ carpeta estas parado.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -42,14 +43,77 @@ def project_id(path: Path) -> str:
     return hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:12]
 
 
-def paths() -> list[Path]:
+def _load() -> list[Path]:
+    """Lo registrado, para quien despues va a escribir.
+
+    Lanza si el archivo existe y no se entiende: contestar [] ahi hacia que el
+    alta siguiente guardara solo lo nuevo encima de toda la lista.
+    """
     try:
         data = json.loads(PROJECTS.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+    except FileNotFoundError:
         return []
+    except (OSError, ValueError) as exc:
+        raise RegistryError(f"no se pudo leer {PROJECTS}, y no se modifico: {exc}") from exc
     if not isinstance(data, list):
-        return []
+        raise RegistryError(f"{PROJECTS} no es una lista de rutas, y no se modifico")
     return [Path(item) for item in data if isinstance(item, str)]
+
+
+def paths() -> list[Path]:
+    try:
+        return _load()
+    except RegistryError:
+        return []
+
+
+@contextlib.contextmanager
+def _exclusive():
+    """Un solo escritor del registro, entre hilos y entre procesos.
+
+    `serve`, el CLI y cada agente son procesos distintos. El lock es del sistema
+    operativo y no un archivo testigo: si el que lo tiene muere, se suelta solo.
+    """
+    HOME.mkdir(parents=True, exist_ok=True)
+    with _write_lock, open(HOME / "projects.lock", "a+b") as testigo:
+        if os.name == "nt":
+            import msvcrt
+
+            limite = time.monotonic() + LOCK_TIMEOUT
+            while True:
+                try:
+                    testigo.seek(0)
+                    msvcrt.locking(testigo.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if time.monotonic() > limite:
+                        raise RegistryError("otro proceso tiene tomado el registro de proyectos") from exc
+                    time.sleep(0.02)
+            try:
+                yield
+            finally:
+                testigo.seek(0)
+                msvcrt.locking(testigo.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(testigo, fcntl.LOCK_EX)  # se suelta al cerrar
+            yield
+
+
+def global_env() -> dict[str, str]:
+    """Las variables de `env.global`, las mismas para los servicios y los scripts.
+
+    `~/.portmaster` solo respalda al home por defecto: con STACKHELX_HOME, el
+    que eligio otra carpeta no espera variables de una que no nombro.
+    """
+    homes = [HOME]
+    if HOME == Path.home() / ".stackhelx":
+        homes.append(Path.home() / ".portmaster")
+    for home in homes:
+        if (home / "env.global").is_file():
+            return config.parse_env_file(home / "env.global")
+    return {}
 
 
 def add(raw: str | Path) -> Path:
@@ -65,19 +129,21 @@ def add(raw: str | Path) -> Path:
             f"{path} no tiene {config.CONFIG_NAMES[0]} y no se detecto nada conocido"
         )
 
-    current = paths()
-    if path not in current:
-        _save(current + [path])
+    with _exclusive():
+        current = _load()
+        if path not in current:
+            _save(current + [path])
     return path
 
 
 def remove(pid: str) -> bool:
-    current = paths()
-    kept = [p for p in current if project_id(p) != pid]
-    if len(kept) == len(current):
-        return False
-    _save(kept)
-    return True
+    with _exclusive():
+        current = _load()
+        kept = [p for p in current if project_id(p) != pid]
+        if len(kept) == len(current):
+            return False
+        _save(kept)
+        return True
 
 
 def export_data() -> list[str]:
@@ -89,6 +155,7 @@ def import_data(data: list[str]) -> list[str]:
     """Importa masivamente rutas de proyectos desde una lista."""
     if not isinstance(data, list):
         raise RegistryError("el formato debe ser una lista de rutas de proyectos")
+    _load()  # un registro ilegible frena todo, no se saltea como una ruta mala
     imported = []
     for item in data:
         if isinstance(item, str):
@@ -102,6 +169,8 @@ def import_data(data: list[str]) -> list[str]:
 
 # Cuanto vale reusar el mapa antes de recalcularlo, para quien lo pida cacheado.
 PORTS_TTL = 30.0
+LOCK_TIMEOUT = 10.0
+_write_lock = threading.Lock()
 _cache_lock = threading.Lock()
 # Sube con cada cambio del registro. Un escaneo que empezo antes de un `add`
 # no puede escribir su resultado despues: seria el estado viejo pisando al
@@ -285,15 +354,28 @@ def _save(items: list[Path]) -> None:
     # Los dos caches salen del mismo recorrido del registro y vencen juntos: el
     # de Docker se sumo despues y quedo afuera de esta linea, y el sintoma fue
     # registrar un proyecto con contenedores y que la fila tardara 30s en salir.
-    with _cache_lock:
-        _ports_cache = None
-        _docker_cache = None
-        _revision += 1
     HOME.mkdir(parents=True, exist_ok=True)
     ordered = sorted({str(p) for p in items})
     tmp = PROJECTS.with_suffix(".tmp")
     tmp.write_text(json.dumps(ordered, indent=2), encoding="utf-8")
-    tmp.replace(PROJECTS)
+    replace_file(tmp, PROJECTS)
+    # Despues de reemplazar: antes, quien leyera en el medio guardaba la lista
+    # vieja como si fuera de esta revision.
+    with _cache_lock:
+        _ports_cache = None
+        _docker_cache = None
+        _revision += 1
+
+
+def replace_file(tmp: Path, destino: Path) -> None:
+    """`Path.replace`, que en Windows falla si justo alguien lo tiene abierto para leer."""
+    for _ in range(50):
+        try:
+            tmp.replace(destino)
+            return
+        except PermissionError:
+            time.sleep(0.02)
+    tmp.replace(destino)
 
 
 def token() -> str:

@@ -4,7 +4,9 @@ Formato de [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
 Versionado semántico: la superficie pública son los comandos del CLI, el
 esquema de `stack.yaml` y las rutas de la API local.
 
-## [Sin publicar]
+## [1.7.1] - 2026-12-25
+
+Actualiza si usas la 1.7.0: el token de la API quedaba al alcance de otros servidores locales.
 
 ### Seguridad
 
@@ -31,6 +33,7 @@ esquema de `stack.yaml` y las rutas de la API local.
 
 - La interfaz lista 20 proyectos por página en vez de 4, y primero los que fallaron y los que corren.
 - `POST /api/projects/{pid}/down` sobre un proyecto que StackHelx no arrancó solo corre los comandos `stop:`; ya no cierra lo que ocupe sus puertos.
+- Al actualizar desde la 1.7.0, un stack que sobrevivió a un cierre brusco de `serve` no se reconoce esa primera vez: ciérralo a mano.
 
 ## [1.7.0] - 2026-12-22
 

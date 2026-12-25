@@ -16,7 +16,7 @@ import psutil
 import pytest
 from rich.console import Console
 
-from stackhelx import config, detect, ports, runner
+from stackhelx import config, detect, ports, registry, runner
 
 # Servidor minimo que anuncia su arranque y se queda escuchando.
 SERVER = (
@@ -113,36 +113,31 @@ def test_down_apaga_el_arbol_y_libera_el_puerto(tmp_path, free_ports):
 
 
 def test_ready_por_log(tmp_path):
+    """Listo con esa linea, no con la primera que salga."""
+    (tmp_path / "srv.py").write_text(
+        "import pathlib, time\n"
+        "print('compilando', flush=True)\n"
+        "time.sleep(1)\n"
+        "pathlib.Path('ya').touch()\n"
+        "print('LISTO PARA RECIBIR', flush=True)\n"
+        "time.sleep(120)\n",
+        encoding="utf-8",
+    )
     stack = stack_from(
         tmp_path,
         f"""
         services:
           srv:
-            command: {sys.executable} -c "print('LISTO PARA RECIBIR', flush=True); import time; time.sleep(120)"
+            command: '"{sys.executable}" srv.py'
             ready: "log:LISTO PARA RECIBIR"
         """,
     )
     engine = make_runner(stack)
     try:
         engine.up()
-        assert engine.procs[0].ready
+        assert (tmp_path / "ya").exists()
     finally:
         engine.down()
-
-
-def test_detached_exitoso(tmp_path):
-    stack = stack_from(
-        tmp_path,
-        f"""
-        services:
-          setup:
-            command: {sys.executable} -c "print('hecho')"
-            detached: true
-        """,
-    )
-    engine = make_runner(stack)
-    engine.up()
-    assert engine.procs[0].ready
 
 
 def test_un_puerto_que_habla_http_se_puede_abrir(tmp_path, free_ports):
@@ -256,13 +251,16 @@ def test_reiniciar_un_servicio_no_toca_al_resto(tmp_path, free_ports):
         intacto = engine.procs[0].popen.pid
         viejo = engine.procs[1].popen.pid
 
+        # Con `shell=True` el servidor es el hijo del shell: matar solo al shell lo deja vivo.
+        arbol = psutil.Process(viejo).children(recursive=True)
+
         engine.restart("dos")
 
         assert engine.procs[1].popen.pid != viejo, "no se reinicio"
         assert engine.procs[1].ready
         assert engine.procs[0].popen.pid == intacto, "el otro servicio se movio"
         assert [p.service.name for p in engine.procs] == ["uno", "dos"], "cambio el orden"
-        assert not psutil.pid_exists(viejo) or not psutil.Process(viejo).is_running()
+        assert psutil.wait_procs(arbol, timeout=5)[1] == []
     finally:
         engine.down()
 
@@ -320,6 +318,7 @@ def test_un_apagado_que_falla_no_revienta(tmp_path):
     engine = make_runner(stack)
     engine.up()
     engine.down()  # no propaga: apagar es lo ultimo que se hace
+    assert "el apagado fallo con codigo 2" in engine.console.file.getvalue()
 
 
 def test_el_error_dice_la_causa_no_solo_el_codigo(tmp_path):
@@ -680,10 +679,15 @@ def test_env_file_inyecta_variables(tmp_path, free_ports):
 
 
 def test_pre_start_y_post_start(tmp_path, free_ports):
+    """Uno antes del servicio y el otro con el servicio ya atendiendo."""
     (port,) = free_ports(1)
-    pre_flag = tmp_path / "pre.txt"
-    post_flag = tmp_path / "post.txt"
-
+    (tmp_path / "hook.py").write_text(
+        "import socket, sys\n"
+        "s = socket.socket(); s.settimeout(2)\n"
+        f"arriba = s.connect_ex(('127.0.0.1', {port})) == 0\n"
+        "open('hooks.txt', 'a').write(f'{sys.argv[1]} {arriba}\\n')\n",
+        encoding="utf-8",
+    )
     stack = stack_from(
         tmp_path,
         f"""
@@ -691,17 +695,14 @@ def test_pre_start_y_post_start(tmp_path, free_ports):
           srv:
             command: {sys.executable} -c "{SERVER.format(port=port)}"
             port: {port}
-            pre_start: {sys.executable} -c "import pathlib; pathlib.Path(r'{pre_flag}').write_text('pre_done')"
-            post_start: {sys.executable} -c "import pathlib; pathlib.Path(r'{post_flag}').write_text('post_done')"
+            pre_start: '"{sys.executable}" hook.py pre'
+            post_start: '"{sys.executable}" hook.py post'
         """,
     )
     engine = make_runner(stack)
     try:
         engine.up()
-        assert pre_flag.exists()
-        assert pre_flag.read_text() == "pre_done"
-        assert post_flag.exists()
-        assert post_flag.read_text() == "post_done"
+        assert (tmp_path / "hooks.txt").read_text().splitlines() == ["pre False", "post True"]
     finally:
         engine.down()
 
@@ -735,7 +736,7 @@ def sin_env_global(tmp_path, monkeypatch):
     """
     hogar = tmp_path / "hogar-de-prueba"
     hogar.mkdir()
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: hogar))
+    monkeypatch.setattr(registry, "HOME", hogar)
     return hogar
 
 
@@ -811,13 +812,8 @@ def test_un_pre_start_colgado_falla_como_arranque_y_no_como_traceback(tmp_path, 
     de decir que servicio y que hook se quedaron esperando, que es lo unico que
     hace falta para saber donde mirar.
 
-    ponytail: el timeout avisa, no acota. Con `shell=True` y la salida por un
-    pipe, `subprocess.run` mata al shell al vencer y vuelve a esperar la salida
-    SIN timeout; el nieto todavia tiene el pipe heredado, asi que la espera dura
-    lo que dure el comando colgado. Medido: `timeout=1` sobre un `sleep(20)`
-    tarda 20.1s en levantar. No deja huerfanos, pero el numero no limita nada.
-    Acotarlo de verdad es Popen + `_terminate_tree`, como el resto del modulo.
-    Por eso este test usa un sleep corto: mide el mensaje, no el limite.
+    Y corta de verdad: el nieto hereda el pipe, y matar solo al shell dejaba
+    la espera durando lo que durara el comando colgado.
     """
     monkeypatch.setattr(runner, "DETACHED_TIMEOUT", 1)
     stack = stack_from(
@@ -826,13 +822,15 @@ def test_un_pre_start_colgado_falla_como_arranque_y_no_como_traceback(tmp_path, 
         services:
           web:
             command: echo arriba
-            pre_start: {sys.executable} -c "import time; time.sleep(3)"
+            pre_start: {sys.executable} -c "import time; time.sleep(30)"
         """,
     )
     engine = make_runner(stack)
     try:
         with pytest.raises(runner.StartupError) as exc:
+            empezo = time.monotonic()
             engine.up()
+        assert time.monotonic() - empezo < 15
         assert "web" in str(exc.value)
         assert "pre_start" in str(exc.value)
     finally:
@@ -1278,6 +1276,7 @@ def test_build_env_compatibilidad_stackhelx_y_portmaster(tmp_path, monkeypatch):
     hogar = tmp_path / "home"
     hogar.mkdir()
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: hogar))
+    monkeypatch.setattr(registry, "HOME", hogar / ".stackhelx")
 
     srv = config.Service(
         name="srv",
@@ -1339,3 +1338,173 @@ def test_build_env_respeta_la_variable_de_agente_si_el_servicio_la_declara(tmp_p
     monkeypatch.setenv("CLAUDECODE", "1")
     env = runner.build_env(_srv_env(tmp_path, {"CLAUDECODE": "1"}))
     assert env["CLAUDECODE"] == "1"
+
+
+def test_el_error_de_arranque_trae_la_causa(tmp_path, free_ports):
+    """El codigo de salida llegaba antes que la ultima linea: el mensaje decia
+    "termino con codigo 1" y la causa quedaba solo en los logs."""
+    (tmp_path / "srv.py").write_text("import modulo_que_no_existe\n", encoding="utf-8")
+    stack = stack_from(
+        tmp_path,
+        f"""
+        services:
+          web:
+            command: '"{sys.executable}" srv.py'
+            port: {free_ports(1)[0]}
+        """,
+    )
+    for _ in range(3):
+        with pytest.raises(runner.StartupError, match="modulo_que_no_existe") as fallo:
+            make_runner(stack).up()
+        assert "\x1b" not in str(fallo.value)
+
+
+HTTP = """
+import socket, sys
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1])))
+s.listen()
+while True:
+    c, _ = s.accept()
+    try:
+        c.recv(4096)
+        c.sendall(f"HTTP/1.1 {sys.argv[2]} X\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n".encode())
+    except OSError:
+        pass
+    c.close()
+"""
+
+
+@pytest.mark.parametrize("codigo, listo", [(200, True), (500, False)])
+def test_ready_por_url_espera_una_respuesta_buena(tmp_path, free_ports, codigo, listo):
+    (port,) = free_ports(1)
+    (tmp_path / "srv.py").write_text(HTTP, encoding="utf-8")
+    stack = stack_from(
+        tmp_path,
+        f"""
+        services:
+          web:
+            command: '"{sys.executable}" srv.py {port} {codigo}'
+            ready: http://127.0.0.1:{port}/salud
+        """,
+    )
+    engine = make_runner(stack, timeout=15.0 if listo else 3.0)
+    try:
+        if listo:
+            engine.up()
+            assert engine.procs[0].ready
+        else:
+            with pytest.raises(runner.StartupError, match="no estuvo listo"):
+                engine.up()
+    finally:
+        engine.down()
+
+
+def test_una_api_que_contesta_404_en_la_raiz_se_puede_abrir(tmp_path, free_ports):
+    (port,) = free_ports(1)
+    (tmp_path / "srv.py").write_text(HTTP, encoding="utf-8")
+    stack = stack_from(
+        tmp_path,
+        f"""
+        services:
+          api:
+            command: '"{sys.executable}" srv.py {port} 404'
+            port: {port}
+        """,
+    )
+    engine = make_runner(stack)
+    try:
+        engine.up()
+        assert engine.procs[0].http
+    finally:
+        engine.down()
+
+
+def test_un_post_start_que_falla_es_un_arranque_fallido(tmp_path):
+    stack = stack_from(
+        tmp_path,
+        f"""
+        services:
+          web:
+            command: {sys.executable} -c "import time; time.sleep(60)"
+            ready: none
+            post_start: {sys.executable} -c "raise SystemExit(3)"
+        """,
+    )
+    engine = make_runner(stack)
+    try:
+        with pytest.raises(runner.StartupError, match="post_start fallo con codigo 3"):
+            engine.up()
+    finally:
+        engine.down()
+
+
+def test_el_reinicio_automatico_para_en_max_retries(tmp_path):
+    (tmp_path / "cae.py").write_text("open('veces.txt', 'a').write('x')\nraise SystemExit(1)\n", encoding="utf-8")
+    stack = stack_from(
+        tmp_path,
+        f"""
+        services:
+          cae:
+            command: '"{sys.executable}" cae.py'
+            ready: none
+            restart: on-failure
+            max_retries: 2
+        """,
+    )
+    engine = make_runner(stack)
+    try:
+        engine.up()
+        hilo = threading.Thread(target=engine.follow, daemon=True)
+        hilo.start()
+        hilo.join(20)
+        assert not hilo.is_alive(), "sigue reintentando"
+        assert (tmp_path / "veces.txt").read_text() == "xxx", "el arranque y dos reintentos"
+    finally:
+        engine.down()
+
+
+def test_se_apaga_primero_lo_que_depende(tmp_path):
+    servicio = """
+          {n}:
+            command: {py} -c "print('arriba')"
+            detached: true
+            needs: [{needs}]
+            stop: {py} -c "open('orden.txt', 'a').write('{n} ')"
+    """
+    cuerpo = "services:\n" + "".join(
+        textwrap.indent(textwrap.dedent(servicio.format(n=n, needs=needs, py=sys.executable)).strip(), "  ") + "\n"
+        for n, needs in (("db", ""), ("api", "db"), ("web", "api"))
+    )
+    engine = make_runner(stack_from(tmp_path, cuerpo))
+    engine.up()
+    engine.down()
+    assert (tmp_path / "orden.txt").read_text().split() == ["web", "api", "db"]
+
+
+@pytest.mark.parametrize("apagar", ["down", "cancel"])
+def test_apagar_justo_al_lanzar_no_deja_el_proceso_vivo(tmp_path, apagar):
+    """La ventana entre crear el proceso y anotarlo: ahi nadie lo tiene en su lista."""
+    stack = stack_from(
+        tmp_path,
+        f"""
+        services:
+          web:
+            command: {sys.executable} -c "import time; time.sleep(60)"
+            port: 1
+        """,
+    )
+    engine = make_runner(stack)
+    lanzar, lanzados = engine._spawn, []
+
+    def lanzar_y_apagar(service):
+        popen = lanzar(service)
+        lanzados.append(popen)
+        getattr(engine, apagar)()
+        return popen
+
+    engine._spawn = lanzar_y_apagar
+    with pytest.raises(runner.StartupError, match="apagado"):
+        engine.up()
+    assert lanzados[0].wait(5) is not None

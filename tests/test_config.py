@@ -230,6 +230,7 @@ def test_parse_env_file(tmp_path):
     env_file.write_text(
         textwrap.dedent("""
         # Comentario
+        #VIEJA=1
         API_KEY=12345
         export DB_HOST="localhost"
         SECRET_TOKEN='super-secret'
@@ -244,7 +245,7 @@ def test_parse_env_file(tmp_path):
     assert parsed["SECRET_TOKEN"] == "super-secret"
     assert parsed["WITH_INLINE"] == "valor"
     assert parsed["EMPTY"] == ""
-    assert "# Comentario" not in parsed
+    assert set(parsed) == {"API_KEY", "DB_HOST", "SECRET_TOKEN", "WITH_INLINE", "EMPTY"}
 
 
 def test_env_file_fuera_de_raiz(tmp_path):
@@ -398,3 +399,22 @@ def test_env_file_desentrecomilla_aunque_haya_comentario_detras(tmp_path):
     assert valores["D"] == "pelado"
     # Un .env roto se deja como esta: no hay nada que adivinar.
     assert valores["E"] == '"sin cerrar'
+
+
+def test_env_file_absoluto_se_rechaza(tmp_path):
+    """Aunque caiga adentro de la raiz: ese stack.yaml no sirve en otra maquina."""
+    body = f"services:\n  api:\n    command: echo hola\n    env_file: '{(tmp_path / '.env').as_posix()}'\n"
+    with pytest.raises(config.ConfigError, match="env_file"):
+        config.load(write(tmp_path, body))
+
+
+@pytest.mark.parametrize("campo, malo, bueno", [
+    ("port", "0", "1"), ("port", "-1", "65535"), ("port", "65536", "3000"), ("port", "true", "80"), ("port", "'3000'", "3000"),
+    ("restart", "a-veces", "on-failure"), ("restart", "3", "always"),
+    ("ready", "cualquiera", "'log:listo'"), ("ready", "'log:'", "http://localhost:3000/"),
+])
+def test_cada_campo_rechaza_lo_invalido_y_acepta_lo_valido(tmp_path, campo, malo, bueno):
+    cuerpo = "services:\n  api:\n    command: echo hola\n    {}: {}\n"
+    with pytest.raises(config.ConfigError, match=campo):
+        config.load(write(tmp_path, cuerpo.format(campo, malo)))
+    config.load(write(tmp_path, cuerpo.format(campo, bueno)))

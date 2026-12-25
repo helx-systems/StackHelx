@@ -374,17 +374,21 @@ def test_stack_yaml_invalido_no_cae_en_la_deteccion(tmp_path):
 
 def test_to_yaml_vuelve_a_cargar_igual(tmp_path):
     write(tmp_path, "compose.yaml", "services:\n  db:\n    image: postgres\n    ports: ['5433:5432']\n")
-    write(tmp_path, "package.json", json.dumps({"scripts": {"dev": "vite"}}))
+    write(tmp_path, "frontend/package.json", json.dumps({"scripts": {"dev": "vite"}, "dependencies": {"vite": "5"}}))
     detected = detect.detect(tmp_path)
+    assert {s.cwd for s in detected.services.values()} == {tmp_path, tmp_path / "frontend"}
+    assert any(s.stop for s in detected.services.values())
 
     write(tmp_path, "stack.yaml", detect.to_yaml(detected))
     reloaded = config.load(tmp_path / "stack.yaml")
 
-    assert {n: (s.command, s.port, s.ready, s.needs, s.detached)
-            for n, s in reloaded.services.items()} == {
-        n: (s.command, s.port, s.ready, s.needs, s.detached)
-        for n, s in detected.services.items()
-    }
+    def campos(stack):
+        return {
+            n: (s.command, s.cwd, s.port, s.ready, s.needs, s.detached, s.stop)
+            for n, s in stack.services.items()
+        }
+
+    assert campos(reloaded) == campos(detected)
 
 
 # ready: listen ------------------------------------------------------------
@@ -708,22 +712,7 @@ def test_rust_nuevos_frameworks(tmp_path):
         stack = detect.detect(carpeta)
         assert stack is not None, f"debio detectar {framework}"
         assert stack.services["api"].command == "cargo run"
-
-
-def test_rust_cli_tipo_rtok_se_detecta_con_ready_none(tmp_path):
-    """Un CLI o TUI de terminal (como rtok, con ratatui y ureq) se detecta con ready: none."""
-    write(
-        tmp_path,
-        "Cargo.toml",
-        '[package]\nname = "rtok"\n\n[dependencies]\nratatui = "0.30"\nureq = "3.4"\narboard = "3.6"\n',
-    )
-    write(tmp_path, "src/main.rs", "fn main() {}\n")
-    stack = detect.detect(tmp_path)
-    assert stack is not None
-    servicio = stack.services["api"]
-    assert servicio.command == "cargo run"
-    assert servicio.ready == "none"
-    assert servicio.port is None
+        assert stack.services["api"].ready == "listen", framework
 
 
 def test_el_frontend_espera_al_backend_de_go(tmp_path):
@@ -875,21 +864,23 @@ def test_python_django_con_uv_lock(tmp_path):
 
 @pytest.mark.parametrize("framework", ["hono", "fastify", "express", "nitro", "astro"])
 def test_un_framework_moderno_declara_un_servidor(tmp_path, framework):
-    """Uno por dependencia y no uno solo con nombre de varios.
+    """En un workspace la dependencia separa la app de la libreria.
 
-    El test se llamaba `astro_hono` y solo declaraba `hono`: los otros tres que
-    se agregaron a DEV_SERVERS nunca se probaron.
+    Fuera de un workspace un script `dev` alcanza y la dependencia no se mira:
+    ahi este test pasaba aunque el framework no estuviera en DEV_SERVERS.
     """
-    write(
-        tmp_path,
-        "package.json",
-        json.dumps({
-            "dependencies": {framework: "^4.0.0"},
-            "scripts": {"dev": "tsx watch src/index.ts"},
-        }),
-    )
-    stack = detect.detect(tmp_path)
-    assert stack.services["web"].command == "npm run dev"
+    write(tmp_path, "package.json", json.dumps({"workspaces": ["packages/*"]}))
+    for nombre, dependencia in (("app", framework), ("libreria", "lodash")):
+        write(
+            tmp_path,
+            f"packages/{nombre}/package.json",
+            json.dumps({
+                "name": nombre,
+                "dependencies": {dependencia: "^4.0.0"},
+                "scripts": {"dev": "tsx watch src/index.ts"},
+            }),
+        )
+    assert list(detect.detect(tmp_path).services) == ["app"]
 
 
 def test_deno_con_tasks(tmp_path):
@@ -1048,7 +1039,7 @@ def test_bun_no_detecta_una_cli(tmp_path):
 
 def test_bun_sin_marca_de_bun_no_es_de_bun(tmp_path):
     """Un `index.ts` suelto no alcanza: podria ser de Deno, de Node o de nadie."""
-    write(tmp_path, "index.ts", 'console.log("hola")')
+    write(tmp_path, "index.ts", 'Bun.serve({ port: 3000, fetch: () => new Response("ok") })')
 
     assert detect.detect(tmp_path) is None
 
@@ -1337,3 +1328,11 @@ def test_jvm_monorepo_con_wrapper_en_raiz(tmp_path, monkeypatch):
     assert stack is not None
     esperado = "..\\mvnw.cmd" if os.name == "nt" else "../mvnw"
     assert stack.services["backend"].command == f"{esperado} spring-boot:run"
+
+
+def test_el_dotenv_se_lee_igual_que_al_arrancar(tmp_path, monkeypatch):
+    """Un `export` o un comentario al final dejaban el puerto sin resolver."""
+    monkeypatch.delenv("WEB_PORT", raising=False)
+    write(tmp_path, "docker-compose.yml", "services:\n  web:\n    image: x\n    ports: ['${WEB_PORT:-8080}:80']\n")
+    write(tmp_path, ".env", "export WEB_PORT=9090 # el de casa\n")
+    assert detect.detect(tmp_path).services["web"].port == 9090

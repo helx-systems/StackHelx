@@ -538,19 +538,21 @@ def test_free_all_libera_el_puerto(tmp_path, free_ports):
             proc.wait()
 
 
+# A mano y no con `http.server`, que en macOS tarda mas de 20s en abrir.
+ESCUCHA = "import socket, time; s = socket.create_server(('127.0.0.1', {port})); time.sleep(60)"
+
+
 @pytest.fixture
 def ajeno(free_ports):
     """Un proceso de verdad con un puerto tomado. No sirve un socket del propio
     pytest: `kill` se niega siempre a cerrarse a si mismo y el test pasaria solo."""
     (port,) = free_ports(1)
-    proc = subprocess.Popen(
-        [sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+    proc = subprocess.Popen([sys.executable, "-c", ESCUCHA.format(port=port)])
     limite = time.monotonic() + 15
     while not ports.accepts(port) and time.monotonic() < limite:
         time.sleep(0.05)
     dueno = ports.scan(port)
+    assert dueno.pid is not None, "el proceso ajeno nunca tomo el puerto"
     yield {"port": port, "name": "x", "projects": ["demo"], "pid": dueno.pid, "create_time": dueno.create_time}
     proc.kill()
     proc.wait()
@@ -592,9 +594,10 @@ def test_up_no_arranca_lo_detectado_si_decis_que_no(tmp_path, monkeypatch):
 def test_ctrl_c_en_up_apaga_lo_que_arranco(tmp_path, monkeypatch, free_ports):
     (port,) = free_ports(1)
     (tmp_path / "stack.yaml").write_text(
-        f"services:\n  web:\n    command: '\"{sys.executable}\" -m http.server {port} --bind 127.0.0.1'\n    port: {port}\n",
+        f"services:\n  web:\n    command: '\"{sys.executable}\" srv.py'\n    port: {port}\n",
         encoding="utf-8",
     )
+    (tmp_path / "srv.py").write_text(ESCUCHA.format(port=port), encoding="utf-8")
     monkeypatch.chdir(tmp_path)
     estaba = []
 

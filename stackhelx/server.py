@@ -701,8 +701,6 @@ def require_token(request: Request) -> None:
     header = request.headers.get("authorization", "")
     supplied = header[7:] if header.lower().startswith("bearer ") else ""
     if not supplied:
-        supplied = request.cookies.get("stackhelx_token") or request.cookies.get("portmaster_token", "")
-    if not supplied:
         supplied = request.query_params.get("token", "")
     if not secrets.compare_digest(supplied, request.app.state.token):
         log.warning("auth rechazada en %s", request.url.path)
@@ -871,26 +869,18 @@ def create_app(token: str | None = None) -> FastAPI:
         return response
 
     @app.get("/", include_in_schema=False)
-    def index(request: Request, token: str = Query("")) -> FileResponse:
+    def index() -> FileResponse:
         response = FileResponse(WEB / "index.html")
-        # Solo lo que trajo quien pide. El fallback a `app.state.token` que habia
-        # aca hacia que un GET / pelado se contestara con el token de verdad en
-        # un Set-Cookie: cualquier proceso local conseguia la llave con un curl,
-        # y con ella corre comandos, porque stack.yaml es ejecutable por diseno.
-        tok = token or request.cookies.get("stackhelx_token") or request.cookies.get("portmaster_token", "")
-        if tok and secrets.compare_digest(tok, request.app.state.token):
-            response.set_cookie(
-                "stackhelx_token",
-                tok,
-                httponly=False,
-                samesite="lax",
-                path="/",
-            )
+        # El token no viaja en cookies: no se separan por puerto, asi que la
+        # recibia cualquier servidor de desarrollo en 127.0.0.1, y con el se
+        # ejecutan comandos. La que haya dejado una version anterior se borra.
+        for vieja in ("stackhelx_token", "portmaster_token"):
+            response.delete_cookie(vieja, path="/")
         return response
 
     app.mount("/static", StaticFiles(directory=WEB), name="static")
 
-    @app.get("/api/state", dependencies=[quota("state", QUOTA_READ), Depends(require_token)])
+    @app.get("/api/state", dependencies=[Depends(require_token), quota("state", QUOTA_READ)])
     def state(
         q: str = Query("", max_length=200),
         status: str = Query("", max_length=20),
@@ -925,7 +915,7 @@ def create_app(token: str | None = None) -> FastAPI:
             "docker": _docker_view(),
         }
 
-    @app.get("/api/browse", dependencies=[quota("state", QUOTA_READ), Depends(require_token)])
+    @app.get("/api/browse", dependencies=[Depends(require_token), quota("state", QUOTA_READ)])
     def browse(path: str = "") -> dict:
         try:
             return browse_module.listing(path)
@@ -933,11 +923,11 @@ def create_app(token: str | None = None) -> FastAPI:
             log.info("browse rechazado: %s", exc)
             raise HTTPException(400, str(exc))
 
-    @app.get("/api/browse/frecuentes", dependencies=[quota("state", QUOTA_READ), Depends(require_token)])
+    @app.get("/api/browse/frecuentes", dependencies=[Depends(require_token), quota("state", QUOTA_READ)])
     def browse_frecuentes() -> dict:
         return {"roots": browse_module.frequent_roots(registry.paths())}
 
-    @app.post("/api/open-folder", dependencies=[quota("write", QUOTA_WRITE), Depends(require_token)])
+    @app.post("/api/open-folder", dependencies=[Depends(require_token), quota("write", QUOTA_WRITE)])
     def open_folder(req: PathRequest) -> dict:
         p = Path(req.path).expanduser()
         if not p.is_absolute():
@@ -964,7 +954,7 @@ def create_app(token: str | None = None) -> FastAPI:
             log.warning("fallo al abrir carpeta %s: %s", p_str, exc)
             raise HTTPException(500, f"fallo al abrir el explorador: {exc}")
 
-    @app.get("/api/editors", dependencies=[quota("state", QUOTA_READ), Depends(require_token)])
+    @app.get("/api/editors", dependencies=[Depends(require_token), quota("state", QUOTA_READ)])
     def list_editors() -> dict:
         """Detecta que editores estan instalados en el sistema."""
         available = []
@@ -980,7 +970,7 @@ def create_app(token: str | None = None) -> FastAPI:
             available.append({"id": "env", "name": f"Sistema ({env_editor})"})
         return {"editors": available}
 
-    @app.post("/api/open-editor", dependencies=[quota("write", QUOTA_WRITE), Depends(require_token)])
+    @app.post("/api/open-editor", dependencies=[Depends(require_token), quota("write", QUOTA_WRITE)])
     def open_editor(req: PathRequest) -> dict:
         p = Path(req.path).expanduser()
         if not p.is_absolute():
@@ -1031,12 +1021,17 @@ def create_app(token: str | None = None) -> FastAPI:
 
         p_str = str(resolved)
         try:
-            # Sin shell=True: en Windows metia la ruta por `cmd.exe /c`, y ahi
-            # `list2cmdline` sola no alcanza (ver `scripts._entrecomillar`).
-            # `shutil.which` devuelve el .cmd completo y CreateProcess lo corre
-            # igual, asi que la capa de shell no aportaba nada y solo abria
-            # superficie a los metacaracteres de cmd en el nombre de la carpeta.
-            subprocess.Popen([found_editor, p_str])
+            comando: list[str] | str = [shutil.which(found_editor) or found_editor, p_str]
+            if os.name == "nt":
+                # Un `.cmd` pasa por cmd.exe aunque no haya shell=True, y
+                # `list2cmdline` solo entrecomilla si hay espacios: abrir `R&D`
+                # ejecutaba `D`. Entre comillas el `&` es texto, y el nombre de
+                # una carpeta de Windows no puede traer comillas.
+                # La barra final de `C:\\` se duplica: sola escaparia la comilla.
+                comando = " ".join(
+                    f'"{parte}\\"' if parte.endswith("\\") else f'"{parte}"' for parte in comando
+                )
+            subprocess.Popen(comando)
             return {"ok": True, "editor": editor_display, "path": p_str}
         except Exception as exc:
             log.warning("fallo al abrir editor %s en %s: %s", found_editor, p_str, exc)
@@ -1044,11 +1039,11 @@ def create_app(token: str | None = None) -> FastAPI:
 
 
 
-    @app.get("/api/projects/{pid}/history", dependencies=[quota("state", QUOTA_READ), Depends(require_token)])
+    @app.get("/api/projects/{pid}/history", dependencies=[Depends(require_token), quota("state", QUOTA_READ)])
     def get_history(pid: str) -> dict:
         return {"history": history.read(pid)}
 
-    @app.get("/api/projects/{pid}/metrics", dependencies=[quota("state", QUOTA_READ), Depends(require_token)])
+    @app.get("/api/projects/{pid}/metrics", dependencies=[Depends(require_token), quota("state", QUOTA_READ)])
     def get_metrics(pid: str) -> dict:
         with sessions_lock:
             session = sessions.get(pid)
@@ -1056,7 +1051,7 @@ def create_app(token: str | None = None) -> FastAPI:
             return {"metrics": {}}
         return {"metrics": session.engine.resource_stats()}
 
-    @app.get("/api/projects/{pid}/env-audit", dependencies=[quota("state", QUOTA_READ), Depends(require_token)])
+    @app.get("/api/projects/{pid}/env-audit", dependencies=[Depends(require_token), quota("state", QUOTA_READ)])
     def get_env_audit(pid: str) -> dict:
         path = _lookup(pid)
         examples = [p for p in (path / ".env.example", path / ".env.template") if p.is_file()]
@@ -1095,7 +1090,7 @@ def create_app(token: str | None = None) -> FastAPI:
 
     @app.get(
         "/api/projects/{pid}/conflicts",
-        dependencies=[quota("state", QUOTA_READ), Depends(require_token)],
+        dependencies=[Depends(require_token), quota("state", QUOTA_READ)],
     )
     def project_conflicts(pid: str) -> dict:
         path = _lookup(pid)
@@ -1143,7 +1138,7 @@ def create_app(token: str | None = None) -> FastAPI:
             "conflicts": conflicts,
         }
 
-    @app.post("/api/projects", dependencies=[quota("write", QUOTA_WRITE), Depends(require_token)])
+    @app.post("/api/projects", dependencies=[Depends(require_token), quota("write", QUOTA_WRITE)])
     def add_project(body: AddProject) -> dict:
         try:
             path = registry.add(body.path)
@@ -1152,11 +1147,11 @@ def create_app(token: str | None = None) -> FastAPI:
             raise HTTPException(400, str(exc))
         return _project_view(path)
 
-    @app.get("/api/projects/export", dependencies=[quota("state", QUOTA_READ), Depends(require_token)])
+    @app.get("/api/projects/export", dependencies=[Depends(require_token), quota("state", QUOTA_READ)])
     def export_projects() -> list[str]:
         return registry.export_data()
 
-    @app.post("/api/projects/import", dependencies=[quota("write", QUOTA_WRITE), Depends(require_token)])
+    @app.post("/api/projects/import", dependencies=[Depends(require_token), quota("write", QUOTA_WRITE)])
     def import_projects(paths_list: list[str]) -> dict:
         try:
             imported = registry.import_data(paths_list)
@@ -1166,13 +1161,13 @@ def create_app(token: str | None = None) -> FastAPI:
         return {"imported": imported, "count": len(imported)}
 
     # Despues de `/export`: declarada antes, se la llevaria como si fuera un pid.
-    @app.get("/api/projects/{pid}", dependencies=[quota("state", QUOTA_READ), Depends(require_token)])
+    @app.get("/api/projects/{pid}", dependencies=[Depends(require_token), quota("state", QUOTA_READ)])
     def project(pid: str) -> dict:
         return _project_view(_lookup(pid))
 
     @app.delete(
         "/api/projects/{pid}",
-        dependencies=[quota("write", QUOTA_WRITE), Depends(require_token)],
+        dependencies=[Depends(require_token), quota("write", QUOTA_WRITE)],
     )
     def drop_project(pid: str) -> dict:
         path = _lookup(pid)
@@ -1199,7 +1194,7 @@ def create_app(token: str | None = None) -> FastAPI:
 
     @app.post(
         "/api/projects/{pid}/freeze",
-        dependencies=[quota("write", QUOTA_WRITE), Depends(require_token)],
+        dependencies=[Depends(require_token), quota("write", QUOTA_WRITE)],
     )
     def freeze(pid: str) -> dict:
         """Congela lo detectado en un stack.yaml editable.
@@ -1228,7 +1223,7 @@ def create_app(token: str | None = None) -> FastAPI:
 
     @app.post(
         "/api/projects/{pid}/up",
-        dependencies=[quota("write", QUOTA_WRITE), Depends(require_token)],
+        dependencies=[Depends(require_token), quota("write", QUOTA_WRITE)],
     )
     def up(pid: str, body: UpRequest) -> dict:
         path = _lookup(pid)
@@ -1254,7 +1249,7 @@ def create_app(token: str | None = None) -> FastAPI:
 
     @app.post(
         "/api/projects/{pid}/switch-profile",
-        dependencies=[quota("write", QUOTA_WRITE), Depends(require_token)],
+        dependencies=[Depends(require_token), quota("write", QUOTA_WRITE)],
     )
     def switch_profile(pid: str, body: SwitchProfileRequest) -> dict:
         path = _lookup(pid)
@@ -1279,7 +1274,7 @@ def create_app(token: str | None = None) -> FastAPI:
 
     @app.post(
         "/api/projects/{pid}/down",
-        dependencies=[quota("write", QUOTA_WRITE), Depends(require_token)],
+        dependencies=[Depends(require_token), quota("write", QUOTA_WRITE)],
     )
     def down(pid: str) -> dict:
         path = _lookup(pid)
@@ -1303,7 +1298,7 @@ def create_app(token: str | None = None) -> FastAPI:
 
     @app.post(
         "/api/projects/{pid}/services/{name}/restart",
-        dependencies=[quota("write", QUOTA_WRITE), Depends(require_token)],
+        dependencies=[Depends(require_token), quota("write", QUOTA_WRITE)],
     )
     def restart(pid: str, name: str) -> dict:
         with sessions_lock:
@@ -1329,7 +1324,7 @@ def create_app(token: str | None = None) -> FastAPI:
 
     @app.get(
         "/api/projects/{pid}/logs",
-        dependencies=[quota("state", QUOTA_READ), Depends(require_token)],
+        dependencies=[Depends(require_token), quota("state", QUOTA_READ)],
     )
     def logs(pid: str, since: int = 0) -> dict:
         with sessions_lock:
@@ -1345,7 +1340,7 @@ def create_app(token: str | None = None) -> FastAPI:
 
     @app.get(
         "/api/projects/{pid}/logs/stream",
-        dependencies=[quota("state", QUOTA_READ), Depends(require_token)],
+        dependencies=[Depends(require_token), quota("state", QUOTA_READ)],
     )
     async def stream_logs(
         pid: str,
@@ -1416,7 +1411,7 @@ def create_app(token: str | None = None) -> FastAPI:
 
     @app.post(
         "/api/ports/{port}/kill",
-        dependencies=[quota("kill", QUOTA_KILL), Depends(require_token)],
+        dependencies=[Depends(require_token), quota("kill", QUOTA_KILL)],
     )
     def kill_port(port: int) -> dict:
         try:
@@ -1446,7 +1441,7 @@ def create_app(token: str | None = None) -> FastAPI:
 
     @app.get(
         "/api/ports/{port}/suggest",
-        dependencies=[quota("state", QUOTA_READ), Depends(require_token)],
+        dependencies=[Depends(require_token), quota("state", QUOTA_READ)],
     )
     def suggest_port(port: int) -> dict:
         try:
@@ -1468,13 +1463,13 @@ def create_app(token: str | None = None) -> FastAPI:
 
     @app.get(
         "/api/mcp/activity",
-        dependencies=[quota("state", QUOTA_READ), Depends(require_token)],
+        dependencies=[Depends(require_token), quota("state", QUOTA_READ)],
     )
     def mcp_activity() -> dict:
         """Telemetría y registro de invocaciones de herramientas MCP para agentes IA."""
         return mcp.get_telemetry()
 
-    @app.get("/api/version", dependencies=[quota("state", QUOTA_READ), Depends(require_token)])
+    @app.get("/api/version", dependencies=[Depends(require_token), quota("state", QUOTA_READ)])
     def version() -> dict:
         """Version y fecha de los estaticos que este servidor sirve.
 
@@ -1495,7 +1490,7 @@ def create_app(token: str | None = None) -> FastAPI:
             "assets": time.strftime("%Y-%m-%d %H:%M", time.localtime(assets)),
         }
 
-    @app.get("/api/health", dependencies=[quota("state", QUOTA_READ), Depends(require_token)])
+    @app.get("/api/health", dependencies=[Depends(require_token), quota("state", QUOTA_READ)])
     def health() -> dict:
         """Salud de todo lo que arrancamos, sin paginar.
 
@@ -1557,12 +1552,12 @@ def create_app(token: str | None = None) -> FastAPI:
                     running_ports.add(descubiertos[name])
         return running_ports
 
-    @app.get("/api/ports/orphans", dependencies=[quota("state", QUOTA_READ), Depends(require_token)])
+    @app.get("/api/ports/orphans", dependencies=[Depends(require_token), quota("state", QUOTA_READ)])
     def orphans() -> dict:
         """Puertos de proyectos registrados ocupados por procesos que no lanzamos."""
         return {"orphans": registry.find_orphans(_active_service_ports())}
 
-    @app.get("/api/ports/system", dependencies=[quota("state", QUOTA_READ), Depends(require_token)])
+    @app.get("/api/ports/system", dependencies=[Depends(require_token), quota("state", QUOTA_READ)])
     def system_ports(udp: bool = False) -> dict:
         """Todos los sockets en escucha del sistema, con el proyecto que los levanto.
 
@@ -1600,7 +1595,7 @@ def create_app(token: str | None = None) -> FastAPI:
 
     @app.post(
         "/api/ports/kill-all",
-        dependencies=[quota("kill", QUOTA_KILL), Depends(require_token)],
+        dependencies=[Depends(require_token), quota("kill", QUOTA_KILL)],
     )
     def kill_all_ports(body: KillAllRequest) -> dict:
         """Cierra los procesos intrusos que ocupan los puertos que pide el cliente.
@@ -1645,7 +1640,7 @@ def create_app(token: str | None = None) -> FastAPI:
 
     @app.post(
         "/api/docker/clean",
-        dependencies=[quota("write", QUOTA_WRITE), Depends(require_token)],
+        dependencies=[Depends(require_token), quota("write", QUOTA_WRITE)],
     )
     def docker_clean(body: CleanRequest) -> dict:
         """Limpia las categorias de Docker que pidio el usuario."""
@@ -1655,7 +1650,7 @@ def create_app(token: str | None = None) -> FastAPI:
 
     @app.get(
         "/api/docker/containers",
-        dependencies=[quota("state", QUOTA_READ), Depends(require_token)],
+        dependencies=[Depends(require_token), quota("state", QUOTA_READ)],
     )
     def docker_containers() -> dict:
         """Los contenedores corriendo, para que Reiniciar diga que se va a llevar.
@@ -1668,7 +1663,7 @@ def create_app(token: str | None = None) -> FastAPI:
 
     @app.get(
         "/api/docker/usage",
-        dependencies=[quota("state", QUOTA_READ), Depends(require_token)],
+        dependencies=[Depends(require_token), quota("state", QUOTA_READ)],
     )
     def docker_usage() -> dict:
         """La tabla de `docker system df`, para elegir con un numero delante.
@@ -1681,7 +1676,7 @@ def create_app(token: str | None = None) -> FastAPI:
 
     @app.post(
         "/api/docker/{action}",
-        dependencies=[quota("write", QUOTA_WRITE), Depends(require_token)],
+        dependencies=[Depends(require_token), quota("write", QUOTA_WRITE)],
     )
     def docker_action(action: Literal["start", "restart"]) -> dict:
         """Arranca o reinicia Docker Desktop. Si esta arriba lo dice `doctor`.
@@ -1700,7 +1695,7 @@ def create_app(token: str | None = None) -> FastAPI:
 
     @app.post(
         "/api/share",
-        dependencies=[quota("write", QUOTA_WRITE), Depends(require_token)],
+        dependencies=[Depends(require_token), quota("write", QUOTA_WRITE)],
     )
     def share_port(request: Request, port: int, provider: str | None = None) -> dict:
         """Inicia un tunel efimero para compartir un puerto."""
@@ -1760,7 +1755,7 @@ def create_app(token: str | None = None) -> FastAPI:
 
     @app.delete(
         "/api/share/{port}",
-        dependencies=[quota("write", QUOTA_WRITE), Depends(require_token)],
+        dependencies=[Depends(require_token), quota("write", QUOTA_WRITE)],
     )
     def stop_share_port(port: int) -> dict:
         """Detiene un tunel activo."""

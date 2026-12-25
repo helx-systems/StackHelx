@@ -58,7 +58,7 @@ log = logging.getLogger("stackhelx.server")
 
 WEB = Path(__file__).parent / "web"
 LOG_LINES = 500
-PAGE_SIZE = 4
+PAGE_SIZE = 20
 # Esperas entre re-sondeos HTTP, en segundos. Cuatro intentos y se abandona: un
 # servicio que no habla HTTP no va a empezar a hacerlo, y lo que se busca cabe
 # en el primer medio minuto de vida del servicio.
@@ -888,9 +888,7 @@ def create_app(token: str | None = None) -> FastAPI:
         size: int = Query(PAGE_SIZE, ge=1, le=50),
     ) -> dict:
         known = registry.paths()
-        paths = _matching(known, q)
-        if status:
-            paths = [p for p in paths if _status_match(p, status)]
+        paths = _by_status(_matching(known, q), status)
         total = len(paths)
         pages = max(1, -(-total // size))
         page = min(page, pages)
@@ -1796,21 +1794,41 @@ def _matching(paths: list[Path], needle: str) -> list[Path]:
     return [p for p in paths if needle in p.name.lower() or needle in str(p).lower()]
 
 
-def _status_match(path: Path, wanted: str) -> bool:
-    """Filtra por estado general del proyecto."""
+def _status_of(path: Path) -> str:
+    """Estado general del proyecto, sin armar su vista."""
     pid = registry.project_id(path)
     with sessions_lock:
         session = sessions.get(pid)
     state = session.state if session else "stopped"
     if state == "stopped" and _external_ports().get(path):
         state = "external"
-    if wanted == "running":
-        return state in ("starting", "running", "external")
-    if wanted == "stopped":
-        return state == "stopped"
-    if wanted == "error":
-        return state in ("error", "invalid")
-    return True
+    try:
+        _stack_para_la_vista(path)
+    except config.ConfigError:
+        state = "invalid"  # igual que en `_project_view`
+    return state
+
+
+# En el orden en que se listan: lo que fallo, lo que corre, y el resto.
+_STATUS_GROUPS = {
+    "error": ("error", "invalid"),
+    "running": ("starting", "running", "external", "stopping"),
+    "stopped": ("stopped",),
+}
+
+
+def _by_status(paths: list[Path], wanted: str) -> list[Path]:
+    """Filtra por estado y pone primero lo que pide atencion.
+
+    Por orden alfabetico, un proyecto corriendo o caido podia quedar en la
+    segunda pagina, sin nada en la primera que lo dijera.
+    """
+    grupo_de = {state: grupo for grupo, states in _STATUS_GROUPS.items() for state in states}
+    orden = list(_STATUS_GROUPS)
+    grupos = {path: grupo_de[_status_of(path)] for path in paths}
+    if wanted in orden:
+        paths = [p for p in paths if grupos[p] == wanted]
+    return sorted(paths, key=lambda p: orden.index(grupos[p]))
 
 
 def _project_view(path: Path) -> dict:

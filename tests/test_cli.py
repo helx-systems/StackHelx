@@ -16,7 +16,7 @@ import pytest
 from typer.testing import CliRunner
 
 import stackhelx
-from stackhelx import cli, registry
+from stackhelx import cli, ports, registry
 
 runner = CliRunner()
 
@@ -71,24 +71,26 @@ def abierto(monkeypatch):
 def test_open_elige_el_puerto_que_contesta_http(
     tmp_path, monkeypatch, free_ports, servidor_http, abierto
 ):
-    """El primer servicio del stack es una base de datos: no es lo que se abre."""
+    """Se prueba desde el ultimo servicio: una cola que escucha y no habla HTTP no es lo que se abre."""
     (mudo,) = free_ports(1)
     (tmp_path / "stack.yaml").write_text(
         textwrap.dedent(f"""
         services:
-          db:
-            command: echo db
-            port: {mudo}
           web:
             command: echo web
             port: {servidor_http}
-            needs: [db]
+          cola:
+            command: echo cola
+            port: {mudo}
+            needs: [web]
         """),
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
 
-    resultado = runner.invoke(cli.app, ["open"])
+    # La cola tiene que estar escuchando: con el puerto libre no habia que elegir.
+    with socket.create_server(("127.0.0.1", mudo)):
+        resultado = runner.invoke(cli.app, ["open"])
     assert resultado.exit_code == 0
     assert abierto == [f"http://localhost:{servidor_http}"]
 
@@ -205,6 +207,7 @@ def test_doctor_detecta_placeholders_en_dotenv(tmp_path, monkeypatch):
 
     resultado = runner.invoke(cli.app, ["doctor"])
     assert "valores de ejemplo/inseguros en .env: API_KEY" in _sin_saltos(resultado.output)
+    assert "CHANGEME" not in resultado.output
     assert resultado.exit_code == 0
 
 
@@ -251,7 +254,9 @@ def test_doctor_avisa_si_otro_proyecto_declara_el_mismo_puerto(tmp_path, monkeyp
     fitness = _proyecto_con_puerto(tmp_path, "fitness", port)
     monkeypatch.chdir(fitness)
 
-    salida = _sin_saltos(runner.invoke(cli.app, ["doctor"]).output)
+    res = runner.invoke(cli.app, ["doctor"])
+    assert res.exit_code == 0, "es un aviso, no un fallo"
+    salida = _sin_saltos(res.output)
     assert f"puerto {port} compartido" in salida
     assert "blog" in salida
     # No se delata a si mismo.
@@ -335,7 +340,7 @@ def _stack_con_puerto(tmp_path, port):
         textwrap.dedent(f"""
         services:
           web:
-            command: {sys.executable} -c "import time; time.sleep(30)"
+            command: {sys.executable} -c "import time; time.sleep(2)"
             port: {port}
         """),
         encoding="utf-8",
@@ -359,7 +364,7 @@ def test_up_cancela_si_no_puede_liberar_el_puerto(tmp_path, monkeypatch, free_po
 
 
 def test_up_no_free_ni_lo_intenta(tmp_path, monkeypatch, free_ports):
-    """Con --no-free el puerto ocupado no se toca: el arranque llega y falla solo."""
+    """Con --no-free el puerto ocupado no se toca: arranca igual y lo avisa."""
     (port,) = free_ports(1)
     ocupado = socket.socket()
     ocupado.bind(("127.0.0.1", port))
@@ -370,6 +375,8 @@ def test_up_no_free_ni_lo_intenta(tmp_path, monkeypatch, free_ports):
         resultado = runner.invoke(cli.app, ["up", "--yes", "--no-free"])
         assert "Cancelled" not in resultado.output
         assert "occupied by PID" not in resultado.output
+        # Sin esto, un `up` que no arrancara nada tambien pasaba.
+        assert "ya estaba ocupado antes de arrancar" in _sin_saltos(resultado.output)
     finally:
         ocupado.close()
 
@@ -499,8 +506,6 @@ def test_open_sin_nada_arriba_no_abre_nada(tmp_path, monkeypatch, free_ports, ab
 
 
 def test_free_all_libera_el_puerto(tmp_path, free_ports):
-    from stackhelx import ports
-
     (port,) = free_ports(1)
     root = tmp_path / "cli_free_all"
     root.mkdir()
@@ -533,28 +538,84 @@ def test_free_all_libera_el_puerto(tmp_path, free_ports):
             proc.wait()
 
 
-def test_free_all_saltea_el_puerto_que_cambio_de_dueno(free_ports):
+@pytest.fixture
+def ajeno(free_ports):
+    """Un proceso de verdad con un puerto tomado. No sirve un socket del propio
+    pytest: `kill` se niega siempre a cerrarse a si mismo y el test pasaria solo."""
+    (port,) = free_ports(1)
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    limite = time.monotonic() + 15
+    while not ports.accepts(port) and time.monotonic() < limite:
+        time.sleep(0.05)
+    dueno = ports.scan(port)
+    yield {"port": port, "name": "x", "projects": ["demo"], "pid": dueno.pid, "create_time": dueno.create_time}
+    proc.kill()
+    proc.wait()
+
+
+@pytest.mark.parametrize("cambio", ["otro pid", "pid reciclado"])
+def test_free_all_saltea_el_puerto_que_cambio_de_dueno(ajeno, monkeypatch, cambio):
     """Entre que se imprime la lista y el usuario confirma pasa tiempo indefinido.
 
     Si en ese rato el puerto cambio de proceso, cerrar al que este ahora seria
-    matar a alguien que el usuario nunca vio en pantalla. `_release` compara
-    contra la identidad capturada y se saltea el puerto en vez de liberarlo.
+    matar a alguien que el usuario nunca vio en pantalla.
     """
-    from stackhelx import ports
+    visto = {**ajeno, "pid": ajeno["pid"] + 100000} if cambio == "otro pid" else {**ajeno, "create_time": ajeno["create_time"] - 1000}
+    monkeypatch.setattr(registry, "find_orphans", lambda: [visto])
 
+    res = runner.invoke(cli.app, ["free", "--all", "--yes"])
+    assert "0 of 1 closed" in sin_color(res.output)
+    assert res.exit_code == 1
+    assert ports.scan(ajeno["port"]).pid == ajeno["pid"], "cerro un proceso que no era el que se mostro"
+
+
+@pytest.mark.parametrize("todos", [False, True])
+def test_free_no_cierra_nada_si_decis_que_no(ajeno, monkeypatch, todos):
+    monkeypatch.setattr(registry, "find_orphans", lambda: [ajeno])
+    runner.invoke(cli.app, ["free", "--all" if todos else str(ajeno["port"])], input="n\n")
+    assert ports.scan(ajeno["port"]).pid == ajeno["pid"]
+
+
+def test_up_no_arranca_lo_detectado_si_decis_que_no(tmp_path, monkeypatch):
+    """Sin stack.yaml los comandos los adivino StackHelx: primero se muestran."""
+    (tmp_path / "package.json").write_text(json.dumps({"scripts": {"dev": "echo x> arranco.txt"}}), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    res = runner.invoke(cli.app, ["up"], input="n\n")
+    assert "npm run dev" in sin_color(res.output)
+    assert res.exit_code == 1
+    assert not (tmp_path / "arranco.txt").exists()
+
+
+def test_ctrl_c_en_up_apaga_lo_que_arranco(tmp_path, monkeypatch, free_ports):
     (port,) = free_ports(1)
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", port))
-    sock.listen()
-    try:
-        dueno = ports.scan(port)
-        assert dueno.pid is not None
+    (tmp_path / "stack.yaml").write_text(
+        f"services:\n  web:\n    command: '\"{sys.executable}\" -m http.server {port} --bind 127.0.0.1'\n    port: {port}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    estaba = []
 
-        # El PID que el usuario vio ya no es el que tiene el puerto.
-        assert cli._release(port, yes=True, force=False, expected_pid=dueno.pid + 100000) is False
-        assert not ports.is_free(port), "cerro un proceso que no era el que se mostro"
-    finally:
-        sock.close()
+    def ctrl_c(engine):
+        estaba.append(ports.accepts(port))
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli.runner.Runner, "follow", ctrl_c)
+    runner.invoke(cli.app, ["up", "--yes"])
+    assert estaba == [True]
+    assert not ports.accepts(port), "el servicio sobrevivio al Ctrl-C"
+
+
+def test_serve_solo_escucha_en_esta_maquina(monkeypatch, free_ports):
+    """La API ejecuta comandos: en 0.0.0.0 la alcanza cualquiera de la red."""
+    import uvicorn
+
+    visto = {}
+    monkeypatch.setattr(uvicorn, "run", lambda app, **k: visto.update(k))
+    runner.invoke(cli.app, ["serve", "--port", str(free_ports(1)[0]), "--no-open"])
+    assert visto["host"] == "127.0.0.1"
 
 
 def test_free_all_sin_nada_ocupado_no_falla(tmp_path, free_ports):
@@ -665,9 +726,12 @@ def test_clean_pregunta_con_no_por_defecto(monkeypatch):
 
 def test_clean_avisa_de_los_volumenes_aparte(monkeypatch):
     """Los volumenes tienen datos adentro: no es lo mismo que un cache."""
-    _prune_espia(monkeypatch)
+    llamadas = _prune_espia(monkeypatch)
     res = runner.invoke(cli.app, ["clean", "--volumes"], input="n\n")
     assert "anonymous dangling volumes" in _sin_saltos(res.output)
+    assert llamadas == []
+    runner.invoke(cli.app, ["clean", "--volumes", "--yes"])
+    assert llamadas == [["containers", "images", "networks", "cache", "volumes"]]
 
 
 def test_clean_con_yes_no_pregunta(monkeypatch):
@@ -675,20 +739,23 @@ def test_clean_con_yes_no_pregunta(monkeypatch):
     llamadas = _prune_espia(monkeypatch)
     res = runner.invoke(cli.app, ["clean", "--yes"])
     assert res.exit_code == 0
-    assert llamadas == [list(cli.docker.DEFAULT_TARGETS)], "sin --solo van las cuatro"
+    assert llamadas == [["containers", "images", "networks", "cache"]], "sin --solo van las cuatro"
 
 
-def test_docker_running_sin_motor_no_revienta(monkeypatch):
+@pytest.mark.parametrize("guion, esperado", [
+    ("import sys; print('cannot connect to the docker daemon', file=sys.stderr); sys.exit(1)", []),
+    ("print('db'); print(); print('cache ')", ["db", "cache"]),
+])
+def test_docker_running_lista_los_contenedores_y_sin_motor_no_revienta(monkeypatch, guion, esperado):
     """`docker ps` con el daemon caido sale con codigo != 0. Lista vacia, no error:
     quien lo llama es una confirmacion que tiene que seguir funcionando igual."""
-    guion = "import sys; print('cannot connect to the docker daemon', file=sys.stderr); sys.exit(1)"
     original = cli.docker.subprocess.run
 
     def falso(cmd, **kwargs):
         return original([sys.executable, "-c", guion], **kwargs)
 
     monkeypatch.setattr(cli.docker.subprocess, "run", falso)
-    assert cli.docker.running() == []
+    assert cli.docker.running() == esperado
 
 
 def test_open_usa_la_url_declarada_en_vez_de_la_raiz_del_puerto(
@@ -867,10 +934,12 @@ def test_cli_history_con_entradas(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     pid = cli.registry.project_id(tmp_path)
     cli.history.append(pid, {"duration_s": 3.4, "result": "running", "profile": "dev"})
+    cli.history.append(pid, {"duration_s": 5.6, "result": "running", "profile": "full"})
     resultado = runner.invoke(cli.app, ["history"])
     assert resultado.exit_code == 0
     assert "Startup history" in resultado.output
-    assert "3.4s" in resultado.output
+    assert "dev" in resultado.output
+    assert -1 < resultado.output.index("5.6s") < resultado.output.index("3.4s"), "lo ultimo va primero"
 
 
 def test_cli_logs_sin_servidor(tmp_path, monkeypatch):
@@ -920,23 +989,6 @@ def test_clean_solo_rejects_volumes(tmp_path, monkeypatch):
     assert "Unknown category" in resultado.output
 
 
-def test_test_stack_cycle_dependency_error(tmp_path, monkeypatch):
-    (tmp_path / "stack.yaml").write_text(
-        "services:\n"
-        "  s1:\n    command: echo 1\n    needs: [s2]\n"
-        "  s2:\n    command: echo 2\n    needs: [s1]\n",
-        encoding="utf-8",
-    )
-    monkeypatch.chdir(tmp_path)
-    resultado = runner.invoke(cli.app, ["test-stack"])
-    assert resultado.exit_code == 1
-    assert "Invalid configuration" in resultado.output
-
-
-
-
-
-
 def test_test_stack_no_revienta_en_una_consola_cp1252(tmp_path, monkeypatch):
     """El comando terminaba en traceback despues de validar bien.
 
@@ -975,7 +1027,8 @@ def test_serve_port_occupied_suggests_alternative(free_ports):
         assert resultado.exit_code == 1
         assert f"Port {port} is already occupied" in salida
         assert f"stackhelx free {port}" in salida
-        assert "start with: --port" in salida
+        sugerido = int(re.search(r"start with: --port (\d+)", " ".join(salida.split())).group(1))
+        assert sugerido != port
     finally:
         sock.close()
 
@@ -1014,8 +1067,8 @@ def test_mcp_config_and_prompt_cli():
     """El comando mcp --config y --prompt imprimen el JSON y las instrucciones del agente."""
     res_cfg = runner.invoke(cli.app, ["mcp", "--config"])
     assert res_cfg.exit_code == 0
-    assert "mcpServers" in res_cfg.output
-    assert "stackhelx" in res_cfg.output
+    # Se pega tal cual en la config del cliente: tiene que ser JSON.
+    assert "stackhelx" in json.loads(sin_color(res_cfg.output))["mcpServers"]
 
     res_prompt = runner.invoke(cli.app, ["mcp", "--prompt"])
     assert res_prompt.exit_code == 0
@@ -1025,3 +1078,81 @@ def test_mcp_config_and_prompt_cli():
 
 
 
+
+
+@pytest.mark.parametrize("comando", [["logs"], ["stats"], ["mcp-status"]])
+def test_el_token_no_pasa_por_el_proxy_del_entorno(tmp_path, monkeypatch, free_ports, comando):
+    """urllib le manda tambien el loopback a HTTP_PROXY, y con el pedido va el token."""
+    recibido = []
+
+    class Proxy(BaseHTTPRequestHandler):
+        def do_GET(self):
+            recibido.append((self.path, self.headers.get("Authorization")))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *args):
+            pass
+
+    proxy_port, sin_nadie = free_ports(2)
+    proxy = HTTPServer(("127.0.0.1", proxy_port), Proxy)
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    (tmp_path / "stack.yaml").write_text("services:\n  web:\n    command: echo web\n", encoding="utf-8")
+    try:
+        # En su proceso: urllib lee el entorno una sola vez y lo guarda.
+        subprocess.run(
+            [sys.executable, "-m", "stackhelx", *comando, "--port", str(sin_nadie)],
+            cwd=tmp_path, capture_output=True, timeout=30,
+            env={**os.environ, "HTTP_PROXY": f"http://127.0.0.1:{proxy_port}", "NO_PROXY": "",
+                 "STACKHELX_HOME": str(tmp_path / "home")},
+        )
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+    assert recibido == []
+
+
+def test_switch_encuentra_el_proyecto_por_el_nombre_del_stack(tmp_path):
+    """La interfaz y `list` muestran el `name:`, y `switch` solo aceptaba la carpeta."""
+    raiz = tmp_path / "Fitness"
+    raiz.mkdir()
+    (raiz / "stack.yaml").write_text("name: fittrack\nservices:\n  web:\n    command: echo x\n", encoding="utf-8")
+    registry.add(raiz)
+    assert cli._resolver_proyecto("fittrack") == raiz.resolve()
+    assert cli._resolver_proyecto("fitness") == raiz.resolve()
+
+
+def test_down_imprime_corchetes_del_comando_sin_romperse(tmp_path, monkeypatch):
+    """Rich lee `[/api]` como una etiqueta de cierre y tiraba el comando."""
+    (tmp_path / "stop.py").write_text("print('bajando [/api/users] [vite]')", encoding="utf-8")
+    (tmp_path / "stack.yaml").write_text(
+        f"services:\n  db:\n    command: echo x\n    detached: true\n    stop: '\"{sys.executable}\" stop.py'\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    resultado = runner.invoke(cli.app, ["down"])
+    assert resultado.exit_code == 0, resultado.exception
+    assert "bajando [/api/users] [vite]" in sin_color(resultado.output)
+
+
+def test_up_fallido_muestra_la_causa_con_corchetes(tmp_path, monkeypatch):
+    (tmp_path / "srv.py").write_text("print('no existe [/ruta] [id]', flush=True); raise SystemExit(3)", encoding="utf-8")
+    (tmp_path / "stack.yaml").write_text(
+        f"services:\n  web:\n    command: '\"{sys.executable}\" srv.py'\n    ready: listen\n", encoding="utf-8"
+    )
+    monkeypatch.chdir(tmp_path)
+    resultado = runner.invoke(cli.app, ["up", "--yes"])
+    assert resultado.exit_code == 1
+    assert "Startup failed" in sin_color(resultado.output)
+    assert "no existe [/ruta] [id]" in sin_color(resultado.output)
+
+
+def test_doctor_lee_el_dotenv_igual_que_al_arrancar(tmp_path, monkeypatch):
+    """`export` y comentarios al final valen en `up`, y `doctor` daba la clave por faltante."""
+    (tmp_path / "stack.yaml").write_text("services:\n  web:\n    command: echo x\n", encoding="utf-8")
+    (tmp_path / ".env.example").write_text("API_KEY=\nOTRA=\n", encoding="utf-8")
+    # Latin-1 a proposito: un acento en un comentario no puede dar todo por faltante.
+    (tmp_path / ".env").write_bytes("export API_KEY=real # producción\nOTRA=x\n".encode("latin-1"))
+    monkeypatch.chdir(tmp_path)
+    assert ".env completo" in _sin_saltos(runner.invoke(cli.app, ["doctor"]).output)

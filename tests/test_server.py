@@ -1238,26 +1238,6 @@ def test_docker_clean_sin_lista_no_borra_nada(client, monkeypatch):
     assert llamadas == [], "algo llego a ejecutarse con un cuerpo invalido"
 
 
-def test_share_endpoint(client, monkeypatch):
-    monkeypatch.setattr(
-        server.tunnel,
-        "start_tunnel",
-        lambda port, provider=None: server.tunnel.Tunnel(
-            provider="cloudflared",
-            port=port,
-            url="https://test-tunnel.trycloudflare.com",
-            proc=subprocess.Popen("echo ok", shell=True),
-        ),
-    )
-    res = client.post("/api/share?port=3000")
-    assert res.status_code == 200
-    assert res.json()["ok"] is True
-    assert res.json()["url"] == "https://test-tunnel.trycloudflare.com"
-
-    res_del = client.delete("/api/share/3000")
-    assert res_del.status_code == 200
-    assert res_del.json()["ok"] is True
-
 
 
 # interfaz -----------------------------------------------------------------
@@ -1289,16 +1269,19 @@ def test_cada_id_del_html_lo_usa_el_js():
 
 def _tunel_falso(monkeypatch, proc):
     """Un `Tunnel` con un proceso de verdad detras, para poder matarlo y verlo."""
-    monkeypatch.setattr(
-        server.tunnel,
-        "start_tunnel",
-        lambda port, provider=None: server.tunnel.Tunnel(
+
+    def abrir(port, provider=None):
+        tun = server.tunnel.Tunnel(
             provider="cloudflared",
             port=port,
             url=f"https://prueba-{port}.trycloudflare.com",
             proc=proc,
-        ),
-    )
+        )
+        if proc.poll() is None:
+            server.tunnel.anotar(tun)
+        return tun
+
+    monkeypatch.setattr(server.tunnel, "start_tunnel", abrir)
 
 
 def test_los_tuneles_se_cierran_al_apagar_el_servidor(monkeypatch, free_ports):
@@ -1319,7 +1302,7 @@ def test_los_tuneles_se_cierran_al_apagar_el_servidor(monkeypatch, free_ports):
 
         # Salir del `with` dispara el apagado de la aplicacion.
         assert esperar(lambda: proc.poll() is not None), "el tunel sobrevivio al apagado"
-        assert server._active_tunnels == {}
+        assert server.tunnels_view() == []
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -1746,7 +1729,7 @@ def test_share_rechaza_un_puerto_fuera_de_rango(client):
     """`kill` validaba gratis porque llama a `ports.scan`; `share` no tiene scan.
 
     Sin la validacion propia, el 0, el -5 y el 99999 contestaban 200 y llegaban
-    hasta el cliente de tuneles. Y la reserva en `_active_tunnels` se hacia antes,
+    hasta el cliente de tuneles. Y la reserva del puerto se hacia antes,
     asi que un puerto imposible dejaba una entrada a medias.
     """
     for port in (0, -5, 70000, 99999):

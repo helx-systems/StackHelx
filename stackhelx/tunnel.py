@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import json
+import logging
 import os
 import re
 import shutil
@@ -10,10 +12,15 @@ import subprocess
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Callable
 
-from . import ports, runner
+import psutil
+
+from . import ports, registry, runner
+
+log = logging.getLogger("stackhelx.tunnel")
 
 PROVIDERS = ("cloudflared", "ngrok", "lt", "tailscale")
 TAILSCALE_URL = re.compile(r"https://[a-zA-Z0-9.-]+\.ts\.net(?:/\S*)?")
@@ -51,6 +58,88 @@ class Tunnel:
             runner._terminate_tree(self.proc)
         with contextlib.suppress(subprocess.TimeoutExpired):
             self.proc.wait(timeout=3)
+        if self.proc.poll() is not None:
+            _borrar(self.proc.pid)
+
+
+@dataclass(frozen=True)
+class Registro:
+    """Un tunel anotado en disco, para que lo vea y lo cierre cualquier proceso.
+
+    `serve`, `stackhelx share` y cada MCP abren los suyos. Con la lista en la
+    memoria de cada uno, la interfaz no mostraba los ajenos, y cerrar a la
+    fuerza al dueño dejaba el puerto en internet sin nadie que lo supiera.
+    """
+
+    pid: int
+    create_time: float
+    port: int
+    url: str
+    provider: str
+    owner_pid: int
+    owner_create_time: float
+
+    def sin_otro_duenio(self) -> bool:
+        """Si nadie mas lo va a cerrar: es de este proceso, o el suyo ya murio."""
+        return (
+            self.owner_pid == os.getpid()
+            or runner.survivor(self.owner_pid, self.owner_create_time) is None
+        )
+
+    def cerrar(self) -> bool:
+        """True si no quedo nada vivo. Si queda, sigue anotado."""
+        cerrado = runner.terminate_survivor(self.pid, self.create_time)
+        if cerrado:
+            _borrar(self.pid)
+        return cerrado
+
+
+def _archivo(pid: int) -> Path:
+    # Uno por tunel y no una lista: varios procesos escriben sin pisarse.
+    return registry.HOME / "tunnels" / f"{pid}.json"
+
+
+def _borrar(pid: int) -> None:
+    # En Windows falla si otro proceso lo esta leyendo. No importa: el tunel ya
+    # esta muerto y `abiertos` lo descarta en la proxima lectura.
+    with contextlib.suppress(OSError):
+        _archivo(pid).unlink()
+
+
+def anotar(tun: Tunnel) -> None:
+    registro = Registro(
+        pid=tun.proc.pid,
+        create_time=psutil.Process(tun.proc.pid).create_time(),
+        port=tun.port,
+        url=tun.url,
+        provider=tun.provider,
+        owner_pid=os.getpid(),
+        owner_create_time=psutil.Process().create_time(),
+    )
+    archivo = _archivo(registro.pid)
+    archivo.parent.mkdir(parents=True, exist_ok=True)
+    tmp = archivo.with_suffix(".tmp")
+    tmp.write_text(json.dumps(asdict(registro)), encoding="utf-8")
+    registry.replace_file(tmp, archivo)
+
+
+def abiertos() -> list[Registro]:
+    """Los tuneles vivos de cualquier proceso. Olvida los que ya se cerraron."""
+    vivos = []
+    for archivo in (registry.HOME / "tunnels").glob("*.json"):
+        try:
+            registro = Registro(**json.loads(archivo.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            continue  # lo cerro otro proceso entre el listado y la lectura
+        except (OSError, ValueError, TypeError) as exc:
+            log.warning("registro de tunel ignorado: %s: %s", archivo, exc)
+            continue
+        if runner.survivor(registro.pid, registro.create_time) is None:
+            log.info("el tunel del puerto %d se cerro solo", registro.port)
+            _borrar(registro.pid)
+            continue
+        vivos.append(registro)
+    return sorted(vivos, key=lambda r: r.port)
 
 
 def detect_providers() -> list[str]:
@@ -164,7 +253,13 @@ def start_tunnel(
             f"no se pudo obtener la URL publica del tunel '{chosen}' en {timeout:.0f}s{motivo}"
         )
 
-    return Tunnel(provider=chosen, port=port, url=found_url[0], proc=proc)
+    tun = Tunnel(provider=chosen, port=port, url=found_url[0], proc=proc)
+    try:
+        anotar(tun)
+    except (OSError, psutil.Error) as exc:
+        tun.stop()
+        raise TunnelError(f"no se pudo anotar el tunel, y se cerro: {exc}") from exc
+    return tun
 
 
 def _provider_config(

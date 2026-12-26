@@ -397,7 +397,19 @@ def _matar(procesos):
 
 
 def _vivos(procesos, plazo=0.0):
-    return set(psutil.wait_procs(procesos, timeout=plazo)[1])
+    """Los que siguen corriendo. Un zombie no: murio, y su padre no lo recogio."""
+    limite = time.monotonic() + plazo
+    while True:
+        vivos = set()
+        for proc in procesos:
+            try:
+                if proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE:
+                    vivos.add(proc)
+            except psutil.NoSuchProcess:
+                pass
+        if not vivos or time.monotonic() >= limite:
+            return vivos
+        time.sleep(0.05)
 
 
 def test_la_interfaz_ve_y_cierra_el_tunel_de_otro_proceso(otro_proceso):

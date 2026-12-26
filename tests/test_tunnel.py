@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import time
+from dataclasses import replace
 
 import psutil
 import pytest
@@ -484,8 +485,11 @@ def test_un_tunel_que_no_se_puede_anotar_no_queda_abierto(proveedor_falso):
 
 
 def test_un_tunel_que_no_se_deja_cerrar_no_figura_como_cerrado(otro_proceso, monkeypatch):
-    otro_proceso(3000)
-    monkeypatch.setattr(tunnel.runner, "terminate_survivor", lambda *a: False)
+    _, cliente = otro_proceso(3000)
+    # Resiste el cliente y no el shell: con uno que quede, el puerto sigue publicado.
+    monkeypatch.setattr(
+        tunnel.runner, "terminate_survivor", lambda pid, creado: pid != cliente[0].pid
+    )
     with _interfaz() as web:
         res = web.delete("/api/share/3000")
         assert (res.status_code, "sigue abierto" in res.json()["detail"]) == (500, True)
@@ -521,16 +525,9 @@ def test_stop_cierra_al_cliente_aunque_el_shell_ya_haya_muerto(proveedor_falso):
 
 
 def test_un_registro_viejo_no_borra_al_nuevo_con_el_mismo_pid(otro_proceso):
-    import json
-
     otro_proceso(3000)
-    carpeta = registry.HOME / "tunnels"
-    (nuevo,) = carpeta.glob("*.json")
-    datos = json.loads(nuevo.read_text(encoding="utf-8"))
-    datos["procs"] = [[pid, creado - 100] for pid, creado in datos["procs"]]
-    pid, creado = datos["procs"][0]
-    viejo = carpeta / f"{pid}-{creado}.json"
-    viejo.write_text(json.dumps(datos), encoding="utf-8")
+    (nuevo,) = tunnel.abiertos()
+    viejo = replace(nuevo, procs=[(pid, creado - 100) for pid, creado in nuevo.procs])
 
-    assert [t.port for t in tunnel.abiertos()] == [3000]
-    assert (nuevo.exists(), viejo.exists()) == (True, False)
+    assert viejo.cerrar() is True  # ya no existe: solo olvida su registro
+    assert tunnel.abiertos() == [nuevo]

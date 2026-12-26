@@ -4,7 +4,9 @@ Formato de [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
 Versionado semántico: la superficie pública son los comandos del CLI, el
 esquema de `stack.yaml` y las rutas de la API local.
 
-## [Sin publicar]
+## [1.7.2] - 2026-12-25
+
+Actualiza si compartes puertos con túneles: uno podía quedar abierto a internet sin que lo vieras.
 
 ### Corregido
 

@@ -775,11 +775,9 @@ class CleanRequest(BaseModel):
 # app ----------------------------------------------------------------------
 
 
-# Tuneles abiertos desde la interfaz. `None` marca un puerto reservado mientras
-# el cliente de tuneles arranca, que tarda segundos: sin la reserva, dos pedidos
-# a la vez dejaban uno de los dos procesos fuera del registro y por lo tanto
-# imposible de cerrar.
-_active_tunnels: dict[int, tunnel.Tunnel | None] = {}
+# Puertos con un tunel arrancando, que tarda segundos: sin la reserva, dos
+# pedidos a la vez abrian dos tuneles. Los abiertos los sabe `tunnel.abiertos`.
+_tunnels_starting: set[int] = set()
 _tunnels_lock = threading.Lock()
 
 
@@ -792,30 +790,23 @@ def _docker_view() -> dict:
 def tunnels_view() -> list[dict]:
     """Los tuneles abiertos, para que la interfaz pueda mostrarlos y cerrarlos.
 
-    De paso saca del registro los que se murieron por su cuenta: el cliente de
-    tuneles se puede caer solo, y un puerto que figura expuesto sin estarlo es
-    una mentira justo en el panel que existe para no mentir sobre eso.
+    Todos, no solo los suyos: tambien los de un agente, los de `stackhelx share`
+    y los que dejo un `serve` cerrado a la fuerza.
     """
-    with _tunnels_lock:
-        for port, tun in list(_active_tunnels.items()):
-            if tun is not None and tun.proc.poll() is not None:
-                del _active_tunnels[port]
-                log.info("el tunel del puerto %d se cerro solo", port)
-        return [
-            {"port": port, "url": tun.url, "provider": tun.provider}
-            for port, tun in sorted(_active_tunnels.items())
-            if tun is not None
-        ]
+    return [
+        {"port": t.port, "url": t.url, "provider": t.provider} for t in tunnel.abiertos()
+    ]
 
 
 def _cerrar_tuneles() -> None:
-    """Cierra todo tunel que siga abierto."""
-    with _tunnels_lock:
-        vivos = [t for t in _active_tunnels.values() if t is not None]
-        _active_tunnels.clear()
-    for tun in vivos:
+    """Cierra los tuneles propios y los que se quedaron sin dueño.
+
+    Los de otro proceso vivo no: los cierra el suyo al terminar.
+    """
+    for tun in tunnel.abiertos():
         try:
-            tun.stop()
+            if tun.sin_otro_duenio() and not tun.cerrar():
+                log.warning("el tunel del puerto %d sigue abierto", tun.port)
         except Exception as exc:  # un tunel roto no puede frenar el apagado
             log.warning("no se pudo cerrar el tunel del puerto %d: %s", tun.port, exc)
 
@@ -1698,7 +1689,7 @@ def create_app(token: str | None = None) -> FastAPI:
     def share_port(request: Request, port: int, provider: str | None = None) -> dict:
         """Inicia un tunel efimero para compartir un puerto."""
         # Antes del candado y de la reserva: un puerto que no existe no puede
-        # dejar una entrada a medias en `_active_tunnels`. `kill` valida gratis
+        # quedar reservado en `_tunnels_starting`. `kill` valida gratis
         # porque llama a `ports.scan`; aca no hay ningun scan que lo traiga, y
         # sin esto el 0, el -5 y el 99999 contestaban 200.
         try:
@@ -1726,28 +1717,17 @@ def create_app(token: str | None = None) -> FastAPI:
             )
 
         with _tunnels_lock:
-            # Un tunel que se murio solo no puede bloquear el puerto hasta que
-            # pase el sondeo de estado: la limpieza vivia en `tunnels_view`, o
-            # sea que reabrir dependia de que la interfaz hubiera refrescado.
-            previo = _active_tunnels.get(port)
-            if previo is not None and previo.proc.poll() is not None:
-                del _active_tunnels[port]
-                log.info("el tunel del puerto %d se cerro solo", port)
-            if port in _active_tunnels:
+            if port in _tunnels_starting or any(t.port == port for t in tunnel.abiertos()):
                 return {"ok": False, "detail": f"ya hay un tunel para el puerto {port}"}
-            _active_tunnels[port] = None  # reserva, ver _active_tunnels
+            _tunnels_starting.add(port)
 
         try:
             tun = tunnel.start_tunnel(port, provider=provider)
-        except Exception as exc:
-            with _tunnels_lock:
-                _active_tunnels.pop(port, None)
-            if not isinstance(exc, tunnel.TunnelError):
-                raise
+        except tunnel.TunnelError as exc:
             return {"ok": False, "detail": str(exc)}
-
-        with _tunnels_lock:
-            _active_tunnels[port] = tun
+        finally:
+            with _tunnels_lock:
+                _tunnels_starting.discard(port)
         log.info("tunel abierto en el puerto %d via %s", port, tun.provider)
         return {"ok": True, "url": tun.url, "provider": tun.provider, "port": port}
 
@@ -1756,16 +1736,13 @@ def create_app(token: str | None = None) -> FastAPI:
         dependencies=[Depends(require_token), quota("write", QUOTA_WRITE)],
     )
     def stop_share_port(port: int) -> dict:
-        """Detiene un tunel activo."""
-        with _tunnels_lock:
-            # Solo un tunel ya arrancado. Sacar una reserva liberaria el puerto
-            # mientras su proceso todavia esta naciendo, y ese quedaria afuera.
-            tun = _active_tunnels.get(port)
-            if tun is not None:
-                del _active_tunnels[port]
-        if tun is None:
+        """Cierra todo tunel que publique el puerto, lo haya abierto quien lo haya abierto."""
+        activos = [t for t in tunnel.abiertos() if t.port == port]
+        if not activos:
             return {"ok": False, "detail": f"No hay tunel activo para el puerto {port}."}
-        tun.stop()
+        # La lista completa antes de mirar: uno que falla no deja abiertos a los demas.
+        if not all([t.cerrar() for t in activos]):
+            raise HTTPException(500, f"no se pudo cerrar el tunel del puerto {port}: sigue abierto")
         log.info("tunel del puerto %d cerrado", port)
         return {"ok": True, "detail": f"Tunel para puerto {port} cerrado."}
 

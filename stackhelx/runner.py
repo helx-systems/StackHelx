@@ -942,8 +942,7 @@ def terminate_survivor(pid: int, create_time: float) -> bool:
         victims = parent.children(recursive=True) + [parent]
     except psutil.NoSuchProcess:
         return True
-    _terminate_all(victims, SHUTDOWN_TIMEOUT)
-    return not psutil.wait_procs(victims, timeout=0)[1]
+    return not _terminate_all(victims, SHUTDOWN_TIMEOUT)
 
 
 def survivor(pid: int, create_time: float) -> psutil.Process | None:
@@ -955,17 +954,42 @@ def survivor(pid: int, create_time: float) -> psutil.Process | None:
         return None
 
 
-def _terminate_all(victims: list[psutil.Process], timeout: float) -> None:
+def _sigue_vivo(proc: psutil.Process) -> bool:
+    try:
+        return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return False
+    except psutil.AccessDenied:
+        return True
+
+
+def _esperar_cierre(procs: list[psutil.Process], timeout: float) -> list[psutil.Process]:
+    """Los que siguen vivos al vencer el plazo.
+
+    `wait_procs` solo no alcanza en POSIX: el hijo de otro proceso queda zombie
+    hasta que su padre lo recoge, y lo cuenta como vivo aunque ya este muerto.
+    """
+    limite = time.monotonic() + timeout
+    while True:
+        resto = max(0.0, limite - time.monotonic())
+        _, procs = psutil.wait_procs(procs, timeout=min(0.2, resto))
+        procs = [p for p in procs if _sigue_vivo(p)]
+        if not procs or resto == 0:
+            return procs
+
+
+def _terminate_all(victims: list[psutil.Process], timeout: float) -> list[psutil.Process]:
+    """Cierra todos, a la fuerza si hace falta. Devuelve los que sobrevivieron."""
     for victim in victims:
         try:
             victim.terminate()
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
 
-    _, alive = psutil.wait_procs(victims, timeout=timeout)
+    alive = _esperar_cierre(victims, timeout)
     for victim in alive:
         try:
             victim.kill()
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
-    psutil.wait_procs(alive, timeout=min(2.0, timeout))
+    return _esperar_cierre(alive, min(2.0, timeout))

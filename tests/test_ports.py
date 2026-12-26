@@ -175,12 +175,17 @@ def test_kill_rechaza_el_proxy_de_docker():
     """
     nombre = "wslrelay.exe" if os.name == "nt" else "docker-proxy"
     impostor = pathlib.Path(sys.executable).with_name(nombre)
+    origen, args = sys.executable, ["-c", "import time; time.sleep(60)"]
+    if sys.platform == "darwin":
+        # Ahi el python es un lanzador que se reemplaza por otro binario al
+        # arrancar: la copia perdia el nombre a mitad del test.
+        origen, args = "/bin/sleep", ["60"]
     try:
-        shutil.copy2(sys.executable, impostor)
+        shutil.copy2(origen, impostor)
     except OSError:
         pytest.skip("directorio del interprete no escribible")
 
-    proc = subprocess.Popen([str(impostor), "-c", "import time; time.sleep(60)"])
+    proc = subprocess.Popen([str(impostor), *args])
     try:
         status = psutil.Process(proc.pid)
         assert status.name().lower() == nombre

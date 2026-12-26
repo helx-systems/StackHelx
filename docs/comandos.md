@@ -107,6 +107,10 @@ Opens an ephemeral HTTPS tunnel to a local port for testing webhooks, sharing
 previews, or testing on mobile devices. Press `Ctrl-C` to close the tunnel
 immediately.
 
+The dashboard lists every open tunnel and can close it, including the ones opened
+by `share`, by an agent, or left behind by a `serve` that was killed. Stopping
+`serve` closes its own tunnels and the abandoned ones.
+
 **You cannot share the `stackhelx serve` port.** Behind that port sits the API
 that executes commands from your `stack.yaml`: exposing it would leave the token
 as the only barrier between the public internet and your shell. This block
@@ -292,4 +296,5 @@ terminal, three restrictions are enforced in code:
   rate-limit error to stop runaway agent loops.
 
 Any tunnel opened during an MCP session is closed automatically when the session
-ends so tunnel processes never outlive the agent.
+ends. While it is open, the dashboard shows it. If the MCP process is killed, the
+tunnel stays up until you close it from the dashboard or stop `serve`.

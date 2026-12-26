@@ -4,6 +4,13 @@ Formato de [Keep a Changelog](https://keepachangelog.com/es/1.1.0/).
 Versionado semántico: la superficie pública son los comandos del CLI, el
 esquema de `stack.yaml` y las rutas de la API local.
 
+## [Sin publicar]
+
+### Corregido
+
+- **Un túnel podía quedar abierto a internet sin que nada lo mostrara (`tunnel.py`, `server.py`):** si `serve` o el MCP se cerraban a la fuerza, el puerto seguía publicado y el `serve` siguiente no lo veía ni lo podía cerrar. Ahora cada túnel se anota en la carpeta de StackHelx: la interfaz los lista y los cierra todos, también los de un agente y los de `stackhelx share`, y al apagar `serve` se cierran los que quedaron sin dueño. Los túneles abiertos con una versión anterior no se reconocen: ciérralos a mano.
+- `DELETE /api/share/{port}` contesta 500 si el túnel sigue abierto, en vez de darlo por cerrado.
+
 ## [1.7.1] - 2026-12-25
 
 Actualiza si usas la 1.7.0: el token de la API quedaba al alcance de otros servidores locales.

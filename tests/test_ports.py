@@ -175,21 +175,18 @@ def test_kill_rechaza_el_proxy_de_docker():
     """
     nombre = "wslrelay.exe" if os.name == "nt" else "docker-proxy"
     impostor = pathlib.Path(sys.executable).with_name(nombre)
-    # El python de framework de macOS es un lanzador: se reemplaza por este otro
-    # binario al arrancar y pierde el nombre de la copia.
-    app = pathlib.Path(sys.base_prefix) / "Resources/Python.app/Contents/MacOS/Python"
+    origen, args = sys.executable, ["-c", "import time; time.sleep(60)"]
+    if sys.platform == "darwin":
+        # Ahi el python es un lanzador que se reemplaza por otro binario al
+        # arrancar: la copia perdia el nombre a mitad del test.
+        origen, args = "/bin/sleep", ["60"]
     try:
-        shutil.copy2(app if app.exists() else sys.executable, impostor)
+        shutil.copy2(origen, impostor)
     except OSError:
         pytest.skip("directorio del interprete no escribible")
 
-    proc = subprocess.Popen(
-        [str(impostor), "-c", "import time; print('listo', flush=True); time.sleep(60)"],
-        stdout=subprocess.PIPE,
-        text=True,
-    )
+    proc = subprocess.Popen([str(impostor), *args])
     try:
-        assert proc.stdout.readline() == "listo\n"  # ya arranco: el nombre es el final
         status = psutil.Process(proc.pid)
         assert status.name().lower() == nombre
 
@@ -200,7 +197,6 @@ def test_kill_rechaza_el_proxy_de_docker():
         if proc.poll() is None:
             proc.kill()
             proc.wait()
-        proc.stdout.close()
         impostor.unlink(missing_ok=True)
 
 

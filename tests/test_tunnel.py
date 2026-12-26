@@ -6,9 +6,17 @@ import time
 
 import psutil
 import pytest
+from fastapi.testclient import TestClient
 
-from stackhelx import tunnel
+from stackhelx import registry, server, tunnel
 from stackhelx.tunnel import TunnelError
+
+
+@pytest.fixture(autouse=True)
+def hogar(tmp_path, monkeypatch):
+    """Cada tunel se anota en disco: que no sea en el home de quien corre esto."""
+    monkeypatch.setattr(registry, "HOME", tmp_path / "home")
+    monkeypatch.setenv("STACKHELX_HOME", str(tmp_path / "home"))
 
 
 def test_provider_regex_extraction():
@@ -329,3 +337,138 @@ def test_sirve_stackhelx_detecta_propio_pid(monkeypatch):
         ),
     )
     assert tunnel.sirve_stackhelx(7666) is True
+
+
+# Tuneles que abrio otro proceso. El registro vivia en la memoria de quien lo
+# abria: con un `serve` cerrado a la fuerza, el puerto seguia en internet y el
+# `serve` siguiente no lo mostraba ni lo podia cerrar. Lo mismo con los del MCP.
+
+TOKEN = "t" * 32
+
+
+@pytest.fixture
+def otro_proceso(proveedor_falso):
+    """Un proceso aparte que abre un tunel y se queda vivo, como un MCP."""
+    proveedor_falso("cloudflared", MUESTRAS["cloudflared"][0])
+    codigo = (
+        "import sys, time\n"
+        "from stackhelx import tunnel\n"
+        "tun = tunnel.start_tunnel(int(sys.argv[1]), provider='cloudflared', timeout=20)\n"
+        "print(tun.proc.pid, flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    arboles = []
+
+    def abrir(port):
+        duenio = subprocess.Popen(
+            [sys.executable, "-c", codigo, str(port)], stdout=subprocess.PIPE, text=True
+        )
+        shell = psutil.Process(int(duenio.stdout.readline()))
+        cliente = shell.children(recursive=True) + [shell]
+        # En Windows el python del venv es un lanzador: el dueño es su hijo.
+        duenios = [p for p in psutil.Process(duenio.pid).children(recursive=True) if p not in cliente]
+        duenios.append(psutil.Process(duenio.pid))
+        arboles.append((duenio, duenios + cliente))
+        return duenios, cliente
+
+    yield abrir
+    for duenio, procesos in arboles:
+        for proc in procesos:
+            try:
+                proc.kill()
+            except psutil.NoSuchProcess:
+                pass
+        duenio.wait()
+        duenio.stdout.close()
+
+
+def _interfaz():
+    return TestClient(
+        server.create_app(TOKEN),
+        base_url="http://127.0.0.1",
+        headers={"Authorization": f"Bearer {TOKEN}"},
+    )
+
+
+def _matar(procesos):
+    for proc in procesos:
+        proc.kill()
+    psutil.wait_procs(procesos, timeout=10)
+
+
+def _vivos(procesos, plazo=0.0):
+    return set(psutil.wait_procs(procesos, timeout=plazo)[1])
+
+
+def test_la_interfaz_ve_y_cierra_el_tunel_de_otro_proceso(otro_proceso):
+    _, cliente = otro_proceso(3000)
+    with _interfaz() as web:
+        assert web.get("/api/state").json()["tunnels"] == [
+            {"port": 3000, "url": MUESTRAS["cloudflared"][1], "provider": "cloudflared"}
+        ]
+        assert "ya hay un tunel" in web.post("/api/share?port=3000").json()["detail"]
+
+        assert web.delete("/api/share/3000").json()["ok"] is True
+        assert _vivos(cliente, 10) == set(), "el cliente sigue publicando el puerto"
+        assert web.get("/api/state").json()["tunnels"] == []
+
+
+def test_un_serve_nuevo_adopta_el_tunel_de_uno_que_murio(otro_proceso):
+    duenios, cliente = otro_proceso(3000)
+    _matar(duenios)
+    assert _vivos(cliente) == set(cliente), "el caso a probar es que el cliente sobreviva"
+
+    with _interfaz() as web:
+        assert [t["port"] for t in web.get("/api/state").json()["tunnels"]] == [3000]
+
+    assert _vivos(cliente, 10) == set(), "sin dueño y sin serve, no queda quien lo cierre"
+
+
+def test_apagar_serve_no_cierra_el_tunel_de_un_proceso_vivo(otro_proceso):
+    _, cliente = otro_proceso(3000)
+    with _interfaz() as web:
+        assert len(web.get("/api/state").json()["tunnels"]) == 1
+    assert _vivos(cliente, 1) == set(cliente)
+
+
+def test_un_pid_reciclado_no_figura_ni_se_cierra(otro_proceso):
+    """El archivo sobrevive a un reinicio, y ese pid ya puede ser de otro programa."""
+    import json
+
+    _, cliente = otro_proceso(3000)
+    (archivo,) = (registry.HOME / "tunnels").glob("*.json")
+    datos = json.loads(archivo.read_text(encoding="utf-8"))
+    archivo.write_text(json.dumps({**datos, "create_time": datos["create_time"] - 100}), encoding="utf-8")
+
+    with _interfaz() as web:
+        assert web.delete("/api/share/3000").json()["ok"] is False
+        assert web.get("/api/state").json()["tunnels"] == []
+    assert _vivos(cliente, 1) == set(cliente)
+    assert not archivo.exists()
+
+
+def test_un_registro_ilegible_no_esconde_a_los_demas(otro_proceso):
+    otro_proceso(3000)
+    (registry.HOME / "tunnels" / "1.json").write_text("{a medias", encoding="utf-8")
+    (registry.HOME / "tunnels" / "2.json").write_text("[]", encoding="utf-8")
+    assert [t.port for t in tunnel.abiertos()] == [3000]
+
+
+def test_un_tunel_que_no_se_puede_anotar_no_queda_abierto(proveedor_falso):
+    """Sin registro nadie mas lo ve: mejor un error que un puerto publicado a ciegas."""
+    proveedor_falso("cloudflared", MUESTRAS["cloudflared"][0])
+    registry.HOME.mkdir(parents=True)
+    (registry.HOME / "tunnels").write_text("no soy una carpeta", encoding="utf-8")
+
+    with pytest.raises(TunnelError, match="anotar"):
+        tunnel.start_tunnel(3000, provider="cloudflared", timeout=20)
+    assert all(_arbol_muerto(proc.pid) for proc in lanzados)
+
+
+def test_un_tunel_que_no_se_deja_cerrar_no_figura_como_cerrado(otro_proceso, monkeypatch):
+    otro_proceso(3000)
+    monkeypatch.setattr(tunnel.runner, "terminate_survivor", lambda *a: False)
+    with _interfaz() as web:
+        res = web.delete("/api/share/3000")
+        assert (res.status_code, "sigue abierto" in res.json()["detail"]) == (500, True)
+        assert [t["port"] for t in web.get("/api/state").json()["tunnels"]] == [3000]

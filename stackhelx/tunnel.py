@@ -40,6 +40,7 @@ class Tunnel:
     port: int
     url: str
     proc: subprocess.Popen
+    registro: Registro | None = None
 
     def stop(self) -> None:
         """Cierra el cliente de tuneles, y no solo el shell que lo lanzo.
@@ -58,8 +59,8 @@ class Tunnel:
             runner._terminate_tree(self.proc)
         with contextlib.suppress(subprocess.TimeoutExpired):
             self.proc.wait(timeout=3)
-        if self.proc.poll() is not None:
-            _borrar(self.proc.pid)
+        if self.registro:
+            self.registro.cerrar()  # por si el shell murio antes que el cliente
 
 
 @dataclass(frozen=True)
@@ -71,8 +72,9 @@ class Registro:
     fuerza al dueño dejaba el puerto en internet sin nadie que lo supiera.
     """
 
-    pid: int
-    create_time: float
+    # Pid y hora de creacion del shell y de todo lo que lanzo. Con el shell solo,
+    # si moria antes que el cliente, el puerto seguia publicado y sin anotar.
+    procs: list[tuple[int, float]]
     port: int
     url: str
     provider: str
@@ -88,39 +90,57 @@ class Registro:
 
     def cerrar(self) -> bool:
         """True si no quedo nada vivo. Si queda, sigue anotado."""
-        cerrado = runner.terminate_survivor(self.pid, self.create_time)
+        # La lista completa antes de mirar: uno que falla no salva a los demas.
+        cerrado = all([runner.terminate_survivor(*p) for p in self.procs])
         if cerrado:
-            _borrar(self.pid)
+            _borrar(self.archivo())
         return cerrado
 
+    def vivo(self) -> bool:
+        return any(runner.survivor(*p) for p in self.procs)
 
-def _archivo(pid: int) -> Path:
-    # Uno por tunel y no una lista: varios procesos escriben sin pisarse.
-    return registry.HOME / "tunnels" / f"{pid}.json"
+    def archivo(self) -> Path:
+        # Uno por tunel y no una lista: varios procesos escriben sin pisarse. Con
+        # la hora, para que borrar uno viejo no se lleve al que reuso su pid.
+        pid, creado = self.procs[0]
+        return registry.HOME / "tunnels" / f"{pid}-{creado}.json"
 
 
-def _borrar(pid: int) -> None:
+def _borrar(archivo: Path) -> None:
     # En Windows falla si otro proceso lo esta leyendo. No importa: el tunel ya
     # esta muerto y `abiertos` lo descarta en la proxima lectura.
     with contextlib.suppress(OSError):
-        _archivo(pid).unlink()
+        archivo.unlink()
 
 
-def anotar(tun: Tunnel) -> None:
+def anotar(tun: Tunnel) -> Registro:
+    shell = psutil.Process(tun.proc.pid)
     registro = Registro(
-        pid=tun.proc.pid,
-        create_time=psutil.Process(tun.proc.pid).create_time(),
+        procs=[(p.pid, p.create_time()) for p in [shell, *shell.children(recursive=True)]],
         port=tun.port,
         url=tun.url,
         provider=tun.provider,
         owner_pid=os.getpid(),
         owner_create_time=psutil.Process().create_time(),
     )
-    archivo = _archivo(registro.pid)
+    archivo = registro.archivo()
     archivo.parent.mkdir(parents=True, exist_ok=True)
     tmp = archivo.with_suffix(".tmp")
     tmp.write_text(json.dumps(asdict(registro)), encoding="utf-8")
     registry.replace_file(tmp, archivo)
+    return registro
+
+
+def _leer(archivo: Path) -> Registro:
+    datos = json.loads(archivo.read_text(encoding="utf-8"))
+    return Registro(
+        procs=[(int(pid), float(creado)) for pid, creado in datos["procs"]],
+        port=int(datos["port"]),
+        url=str(datos["url"]),
+        provider=str(datos["provider"]),
+        owner_pid=int(datos["owner_pid"]),
+        owner_create_time=float(datos["owner_create_time"]),
+    )
 
 
 def abiertos() -> list[Registro]:
@@ -128,15 +148,15 @@ def abiertos() -> list[Registro]:
     vivos = []
     for archivo in (registry.HOME / "tunnels").glob("*.json"):
         try:
-            registro = Registro(**json.loads(archivo.read_text(encoding="utf-8")))
+            registro = _leer(archivo)
         except FileNotFoundError:
             continue  # lo cerro otro proceso entre el listado y la lectura
-        except (OSError, ValueError, TypeError) as exc:
+        except (OSError, ValueError, TypeError, KeyError) as exc:
             log.warning("registro de tunel ignorado: %s: %s", archivo, exc)
             continue
-        if runner.survivor(registro.pid, registro.create_time) is None:
+        if not registro.vivo():
             log.info("el tunel del puerto %d se cerro solo", registro.port)
-            _borrar(registro.pid)
+            _borrar(archivo)
             continue
         vivos.append(registro)
     return sorted(vivos, key=lambda r: r.port)
@@ -255,7 +275,7 @@ def start_tunnel(
 
     tun = Tunnel(provider=chosen, port=port, url=found_url[0], proc=proc)
     try:
-        anotar(tun)
+        tun.registro = anotar(tun)
     except (OSError, psutil.Error) as exc:
         tun.stop()
         raise TunnelError(f"no se pudo anotar el tunel, y se cerro: {exc}") from exc

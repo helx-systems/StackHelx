@@ -450,7 +450,8 @@ def test_un_pid_reciclado_no_figura_ni_se_cierra(otro_proceso):
     _, cliente = otro_proceso(3000)
     (archivo,) = (registry.HOME / "tunnels").glob("*.json")
     datos = json.loads(archivo.read_text(encoding="utf-8"))
-    archivo.write_text(json.dumps({**datos, "create_time": datos["create_time"] - 100}), encoding="utf-8")
+    datos["procs"] = [[pid, creado - 100] for pid, creado in datos["procs"]]
+    archivo.write_text(json.dumps(datos), encoding="utf-8")
 
     with _interfaz() as web:
         assert web.delete("/api/share/3000").json()["ok"] is False
@@ -460,7 +461,12 @@ def test_un_pid_reciclado_no_figura_ni_se_cierra(otro_proceso):
 
 
 def test_un_registro_ilegible_no_esconde_a_los_demas(otro_proceso):
+    import json
+
     otro_proceso(3000)
+    (bueno,) = (registry.HOME / "tunnels").glob("*.json")
+    datos = {**json.loads(bueno.read_text(encoding="utf-8")), "port": "tres mil"}
+    (registry.HOME / "tunnels" / "3.json").write_text(json.dumps(datos), encoding="utf-8")
     (registry.HOME / "tunnels" / "1.json").write_text("{a medias", encoding="utf-8")
     (registry.HOME / "tunnels" / "2.json").write_text("[]", encoding="utf-8")
     assert [t.port for t in tunnel.abiertos()] == [3000]
@@ -484,3 +490,47 @@ def test_un_tunel_que_no_se_deja_cerrar_no_figura_como_cerrado(otro_proceso, mon
         res = web.delete("/api/share/3000")
         assert (res.status_code, "sigue abierto" in res.json()["detail"]) == (500, True)
         assert [t["port"] for t in web.get("/api/state").json()["tunnels"]] == [3000]
+
+
+def test_el_cliente_sigue_a_la_vista_aunque_muera_su_shell(otro_proceso):
+    """El que publica el puerto es el cliente, no el shell que lo lanzo."""
+    _, cliente = otro_proceso(3000)
+    *descendientes, shell = cliente
+    _matar([shell])
+    assert _vivos(descendientes) == set(descendientes), "el caso a probar es que sobrevivan"
+
+    with _interfaz() as web:
+        assert [t["port"] for t in web.get("/api/state").json()["tunnels"]] == [3000]
+        assert web.delete("/api/share/3000").json()["ok"] is True
+        assert _vivos(descendientes, 10) == set()
+        assert web.get("/api/state").json()["tunnels"] == []
+
+
+def test_stop_cierra_al_cliente_aunque_el_shell_ya_haya_muerto(proveedor_falso):
+    proveedor_falso("cloudflared", MUESTRAS["cloudflared"][0])
+    tun = tunnel.start_tunnel(3000, provider="cloudflared", timeout=20)
+    descendientes = psutil.Process(tun.proc.pid).children(recursive=True)
+    tun.proc.kill()
+    tun.proc.wait()
+    assert _vivos(descendientes) == set(descendientes), "el caso a probar es que sobrevivan"
+
+    tun.stop()
+
+    assert _vivos(descendientes, 10) == set()
+    assert tunnel.abiertos() == []
+
+
+def test_un_registro_viejo_no_borra_al_nuevo_con_el_mismo_pid(otro_proceso):
+    import json
+
+    otro_proceso(3000)
+    carpeta = registry.HOME / "tunnels"
+    (nuevo,) = carpeta.glob("*.json")
+    datos = json.loads(nuevo.read_text(encoding="utf-8"))
+    datos["procs"] = [[pid, creado - 100] for pid, creado in datos["procs"]]
+    pid, creado = datos["procs"][0]
+    viejo = carpeta / f"{pid}-{creado}.json"
+    viejo.write_text(json.dumps(datos), encoding="utf-8")
+
+    assert [t.port for t in tunnel.abiertos()] == [3000]
+    assert (nuevo.exists(), viejo.exists()) == (True, False)
